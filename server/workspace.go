@@ -24,8 +24,7 @@ const (
 )
 
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
-// dir. It returns ok=false if the path would escape the root. filepath.Clean on a
-// rooted copy collapses any ".." so nothing can climb above the root.
+// dir. It returns ok=false if the path would escape the root, including via symlinks.
 func (s *Server) wsResolve(rel string) (string, bool) {
 	base := filepath.Clean(s.m.dir)
 	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
@@ -33,6 +32,30 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 	abs := filepath.Clean(filepath.Join(base, clean))
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
 		return "", false
+	}
+	// Resolve symlinks on the base directory and on the deepest existing path
+	// component so symlinks inside the workspace cannot escape the workspace root.
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		realBase = base
+	}
+	probe := abs
+	for {
+		resolved, err := filepath.EvalSymlinks(probe)
+		if err == nil {
+			if resolved != realBase && !strings.HasPrefix(resolved, realBase+string(os.PathSeparator)) {
+				return "", false
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return "", false
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			break
+		}
+		probe = parent
 	}
 	return abs, true
 }
