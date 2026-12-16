@@ -880,7 +880,7 @@ export const api = {
   chat: (message: string, task?: string, attachments?: ChatAttachment[], seg?: number) =>
     post<{ reply: string; mode: string }>(`/chat${tq(task)}`, { message, attachments, seg }),
   chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
-  // Method 1 file upload: saved to session/task workspace uploads/, returning relative paths for the agent to Read.
+  // File & image upload: saved to session/task workspace uploads/, returning paths + preview URLs.
   chatUpload: async (scope: "task" | "session" | "staging", id: string, files: File[]) => {
     if (MOCK)
       return {
@@ -889,6 +889,8 @@ export const api = {
           path: `uploads/${f.name}`,
           size: f.size,
           abs: `/mock/${f.name}`,
+          content_type: f.type || undefined,
+          url: f.type.startsWith("image/") ? URL.createObjectURL(f) : undefined,
         })),
       };
     const fd = new FormData();
@@ -901,6 +903,16 @@ export const api = {
     });
     if (!r.ok) throw new Error(`Upload failed: ${r.status} ${await r.text()}`);
     return r.json() as Promise<{ attachments: ChatAttachment[] }>;
+  },
+  chatUploadBlobUrl: async (url: string): Promise<string> => {
+    if (url.startsWith("blob:") || url.startsWith("data:")) return url;
+    const token = getToken();
+    const r = await fetch(url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) throw new Error(`Fetch image failed: ${r.status}`);
+    const blob = await r.blob();
+    return URL.createObjectURL(blob);
   },
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
   gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),

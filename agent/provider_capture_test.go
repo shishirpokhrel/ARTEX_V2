@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/norma/llm"
 )
 
 // The transport is the only layer that still sees the wire bodies: norma builds
@@ -21,7 +22,7 @@ func TestRoundTripCapturesRawBodies(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := quotaAwareHTTPClient("", "", llm.FormatAnthropic)
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
@@ -65,7 +66,7 @@ func TestRoundTripCaptures429BodyAlongsideQuotaRewrite(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := quotaAwareHTTPClient("", "", llm.FormatAnthropic)
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
@@ -106,7 +107,7 @@ func TestRoundTripWithoutCaptureIsUnchanged(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := quotaAwareHTTPClient("", "", llm.FormatAnthropic)
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}

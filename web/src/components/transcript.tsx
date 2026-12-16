@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { ChatImageThumb, isImageAttachment } from "@/components/chat-image";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -562,7 +563,7 @@ function fmtBytes(n: number): string {
   return `${n} B`;
 }
 
-type MsgAttachment = { name: string; path: string; size: number };
+type MsgAttachment = { name: string; path: string; size: number; content_type?: string; url?: string };
 
 // parseUserBody splits a user turn's body into text + attachments. The backend stores
 // Detail as JSON {text, attachments} when files were uploaded, else plain text — so we
@@ -603,12 +604,21 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
     };
   }, [inView, step.seq, getDetail, step.summary, inline]);
   const { text, attachments } = parseUserBody(full ?? step.summary);
+  const imageAtts = attachments.filter((a) => isImageAttachment(a) && a.url);
+  const fileAtts = attachments.filter((a) => !(isImageAttachment(a) && a.url));
   return (
     <div ref={ref} className="mt-3 mb-2 flex min-w-0 justify-end gap-2">
       <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1.5">
-        {attachments.length > 0 && (
+        {imageAtts.length > 0 && (
+          <div className="flex min-w-0 max-w-full flex-wrap justify-end gap-2">
+            {imageAtts.map((a) => (
+              <ChatImageThumb key={a.path} name={a.name} url={a.url} sizeLabel={fmtBytes(a.size)} />
+            ))}
+          </div>
+        )}
+        {fileAtts.length > 0 && (
           <div className="flex min-w-0 max-w-full flex-wrap justify-end gap-1.5">
-            {attachments.map((a) => (
+            {fileAtts.map((a) => (
               <div
                 key={a.path}
                 className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border bg-card px-2 py-1 text-xs shadow-sm"

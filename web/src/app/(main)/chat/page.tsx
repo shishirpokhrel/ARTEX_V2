@@ -7,6 +7,7 @@ import {
   Bot,
   ChevronDownIcon,
   ChevronRightIcon,
+  ImageIcon,
   ListChecksIcon,
   Loader2Icon,
   MoreHorizontalIcon,
@@ -22,6 +23,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ChatImageThumb, isImageAttachment } from "@/components/chat-image";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -177,6 +179,8 @@ function Composer({
   allowBtw?: boolean;
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const imageInputRef = React.useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = React.useState(false);
   const atts = attachments ?? [];
   // Send keybinding is controlled by system settings (localStorage); defaults to Enter.
   const sendMode = useChatSendMode();
@@ -185,37 +189,116 @@ function Composer({
     e.preventDefault();
     onSend();
   }
+  function onPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    if (!onPickFiles || disabled || uploading) return;
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const pastedFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind !== "file") continue;
+      const f = item.getAsFile();
+      if (!f) continue;
+      // Ensure clipboard screenshots always have a meaningful filename + extension.
+      if (!f.name || f.name === "image.png") {
+        const ext = f.type === "image/jpeg" ? "jpg" : f.type === "image/webp" ? "webp" : f.type === "image/gif" ? "gif" : "png";
+        pastedFiles.push(new File([f], `pasted-image-${Date.now()}.${ext}`, { type: f.type || "image/png" }));
+      } else {
+        pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      onPickFiles(pastedFiles);
+    }
+  }
+  function onDragOver(e: React.DragEvent<HTMLDivElement>) {
+    if (!onPickFiles || disabled || uploading) return;
+    if (e.dataTransfer?.types?.includes("Files")) {
+      e.preventDefault();
+      if (!dragging) setDragging(true);
+    }
+  }
+  function onDragLeave(e: React.DragEvent<HTMLDivElement>) {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setDragging(false);
+  }
+  function onDrop(e: React.DragEvent<HTMLDivElement>) {
+    setDragging(false);
+    if (!onPickFiles || disabled || uploading) return;
+    const dropped = Array.from(e.dataTransfer?.files ?? []);
+    if (dropped.length > 0) {
+      e.preventDefault();
+      onPickFiles(dropped);
+    }
+  }
   return (
-    <div className="border-t p-3">
+    <div
+      className={`border-t p-3 transition-colors ${dragging ? "bg-primary/5 ring-2 ring-inset ring-primary/40" : ""}`}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
       {atts.length > 0 && (
-        <div className="mb-2 flex flex-wrap gap-1.5">
-          {atts.map((a) => (
-            <div
-              key={a.path}
-              className="flex items-center gap-1.5 rounded-md border bg-muted/50 px-2 py-1 text-xs"
-              title={a.path}
-            >
-              <PaperclipIcon className="size-3 shrink-0 text-primary" />
-              <span className="max-w-[160px] truncate">{a.name}</span>
-              <span className="text-muted-foreground">{fmtBytes(a.size)}</span>
-              {onRemoveAttachment && (
-                <button
-                  type="button"
-                  className="ml-0.5 text-muted-foreground hover:text-foreground"
-                  onClick={() => onRemoveAttachment(a.path)}
-                  title="Remove"
-                >
-                  <XIcon className="size-3" />
-                </button>
-              )}
-            </div>
-          ))}
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          {atts.map((a) =>
+            isImageAttachment(a) && a.url ? (
+              <ChatImageThumb
+                key={a.path}
+                name={a.name}
+                url={a.url}
+                sizeLabel={fmtBytes(a.size)}
+                compact
+                onRemove={onRemoveAttachment ? () => onRemoveAttachment(a.path) : undefined}
+              />
+            ) : (
+              <div
+                key={a.path}
+                className="flex items-center gap-1.5 rounded-md border bg-muted/50 px-2 py-1 text-xs"
+                title={a.path}
+              >
+                <PaperclipIcon className="size-3 shrink-0 text-primary" />
+                <span className="max-w-[160px] truncate">{a.name}</span>
+                <span className="text-muted-foreground">{fmtBytes(a.size)}</span>
+                {onRemoveAttachment && (
+                  <button
+                    type="button"
+                    className="ml-0.5 text-muted-foreground hover:text-foreground"
+                    onClick={() => onRemoveAttachment(a.path)}
+                    title="Remove"
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                )}
+              </div>
+            ),
+          )}
         </div>
       )}
       <div className="flex flex-wrap items-center gap-2">
         {leftSlot ? <div className="w-full sm:w-auto">{leftSlot}</div> : null}
         {onPickFiles && (
           <>
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                e.target.value = "";
+                if (picked.length > 0) onPickFiles(picked);
+              }}
+            />
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={() => imageInputRef.current?.click()}
+              disabled={disabled || uploading}
+              title="Add images (or paste / drop)"
+              aria-label="Add images"
+            >
+              {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <ImageIcon className="size-4" />}
+            </Button>
             <input
               ref={fileInputRef}
               type="file"
@@ -235,6 +318,7 @@ function Composer({
               onClick={() => fileInputRef.current?.click()}
               disabled={disabled || uploading}
               title="Upload files"
+              aria-label="Upload files"
             >
               {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
             </Button>
@@ -248,6 +332,7 @@ function Composer({
           disabled={disabled && !(running && allowBtw)}
           onValueChange={onChange}
           onKeyDown={onKeyDown}
+          onPaste={onPaste}
         />
         {running && allowBtw && isBtwCommand(value) && (
           <Button size="icon" onClick={onSend} aria-label="Send side question" title="Send side question">

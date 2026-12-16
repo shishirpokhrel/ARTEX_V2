@@ -25,10 +25,12 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key
 	return err
 }
 
-// InsertSettingIfAbsent 只在 key 尚未存在时写入，已存在则原样保留并返回 inserted=false。
-// 给 auth.password_hash 这类"只允许首次设置"的键用：判定落在数据库的主键约束上，
-// 调用方先 GetSetting 再写的那种检查就只是快速失败路径——读出错或并发撞车时，
-// 已有的值也不会被 ON CONFLICT DO UPDATE 顺手覆盖掉。
+// InsertSettingIfAbsent writes the value only if the key does not already exist; otherwise
+// it leaves the existing value intact and returns inserted=false.
+// Used for "set-once" keys like auth.password_hash: enforcement relies on the database primary
+// key constraint, so a caller's prior GetSetting check is only a fast-fail path -- even if
+// that read fails or concurrent requests race, an existing value will never be overwritten
+// by ON CONFLICT DO UPDATE.
 func (d *DB) InsertSettingIfAbsent(key, value string) (inserted bool, err error) {
 	res, err := d.Exec(`
 INSERT INTO settings(key, value) VALUES ($1, $2)

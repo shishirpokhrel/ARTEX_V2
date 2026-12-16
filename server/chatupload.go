@@ -3,7 +3,10 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,9 +29,16 @@ type chatAttachment struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
 	Size int64  `json:"size"`
-	// Abs 是落盘的绝对路径(m.dir 已是绝对)。建任务前暂存(scope=staging)时前端要用它把
-	// 提示词写进描述;task/session 走 composeAgentMessage 在后端拼路径,不依赖此字段。
+	// Abs is the absolute path on disk (m.dir is already absolute). For pre-task
+	// staging (scope=staging), the frontend uses it to embed file paths into the
+	// task description; task/session flows build paths on the backend via
+	// composeAgentMessage and do not rely on this field.
 	Abs string `json:"abs,omitempty"`
+	// ContentType is the detected MIME type (e.g. "image/png"), used by the UI
+	// to render inline image thumbnails and by multimodal handlers.
+	ContentType string `json:"content_type,omitempty"`
+	// URL is the authenticated download/preview endpoint for this uploaded file.
+	URL string `json:"url,omitempty"`
 }
 
 // chatUpload implements method-1 file support: it saves one or more files into a chat's
@@ -41,12 +51,14 @@ type chatAttachment struct {
 //
 //	scope=task    → <workDir>/tasks/<id>/uploads/
 //	scope=session → <workDir>/sessions/<id>/uploads/
-//	scope=staging → <workDir>/drafts/<id>/uploads/   (建任务前暂存:任务尚无 ID,
-//	                文件先落这里,前端按返回的 abs 绝对路径写进任务描述)
+//	scope=staging -> <workDir>/drafts/<id>/uploads/   (pre-task staging: before a task
+//	                has an ID, files land here and the frontend writes the returned abs
+//	                paths into the task description)
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	var sub string
 	taskScoped := false
-	switch r.URL.Query().Get("scope") {
+	scope := r.URL.Query().Get("scope")
+	switch scope {
 	case "task":
 		sub = "tasks"
 		taskScoped = true
@@ -55,12 +67,12 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	case "staging":
 		sub = "drafts"
 	default:
-		writeErr(w, 400, "scope 必须是 task / session / staging")
+		writeErr(w, 400, "scope must be task, session, or staging")
 		return
 	}
 	id := r.URL.Query().Get("id")
 	if !safeChatID.MatchString(id) {
-		writeErr(w, 400, "非法 id")
+		writeErr(w, 400, "invalid id")
 		return
 	}
 	if taskScoped {
@@ -69,24 +81,24 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !s.engine.beginTaskOperation(id) {
-			writeErr(w, http.StatusConflict, "任务正在删除，无法上传附件")
+			writeErr(w, http.StatusConflict, "task is being deleted, cannot upload attachments")
 			return
 		}
 		defer s.engine.decInflight(id)
 	}
 	dir := filepath.Join(s.m.dir, sub, id, "uploads")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		writeErr(w, 500, "建目录失败: "+err.Error())
+		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeErr(w, 400, "解析上传失败或超出大小限制: "+err.Error())
+		writeErr(w, 400, "failed to parse upload or size limit exceeded: "+err.Error())
 		return
 	}
 	files := r.MultipartForm.File["file"]
 	if len(files) == 0 {
-		writeErr(w, 400, "缺少上传文件(表单字段 file)")
+		writeErr(w, 400, "missing uploaded file (form field 'file')")
 		return
 	}
 	out := make([]chatAttachment, 0, len(files))
@@ -97,13 +109,91 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		dest := uniqueUploadPath(dir, name)
 		if err := saveUpload(hdr, dest); err != nil {
-			writeErr(w, 500, "保存失败: "+err.Error())
+			writeErr(w, 500, "failed to save file: "+err.Error())
 			return
 		}
 		base := filepath.Base(dest)
-		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
+		ct := detectUploadedContentType(dest, base)
+		fileURL := fmt.Sprintf("/api/chat/upload?scope=%s&id=%s&name=%s",
+			url.QueryEscape(scope), url.QueryEscape(id), url.QueryEscape(base))
+		out = append(out, chatAttachment{
+			Name:        base,
+			Path:        "uploads/" + base,
+			Size:        hdr.Size,
+			Abs:         dest,
+			ContentType: ct,
+			URL:         fileURL,
+		})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
+}
+
+// chatUploadServe streams a previously uploaded chat attachment back to the
+// authenticated UI (e.g. to render image thumbnails and lightbox previews).
+// GET /api/chat/upload?scope=task|session|staging&id=<id>&name=<filename>
+func (s *Server) chatUploadServe(w http.ResponseWriter, r *http.Request) {
+	var sub string
+	switch r.URL.Query().Get("scope") {
+	case "task":
+		sub = "tasks"
+	case "session":
+		sub = "sessions"
+	case "staging":
+		sub = "drafts"
+	default:
+		writeErr(w, 400, "scope must be task, session, or staging")
+		return
+	}
+	id := r.URL.Query().Get("id")
+	if !safeChatID.MatchString(id) {
+		writeErr(w, 400, "invalid id")
+		return
+	}
+	name := r.URL.Query().Get("name")
+	if name == "" || name == "." || name == ".." || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) {
+		writeErr(w, 400, "invalid name")
+		return
+	}
+	target := filepath.Join(s.m.dir, sub, id, "uploads", name)
+	fi, err := os.Stat(target)
+	if err != nil || !fi.Mode().IsRegular() {
+		writeErr(w, 404, "file not found")
+		return
+	}
+	ct := detectUploadedContentType(target, name)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	// Only allow inline rendering for safe raster image formats; force attachment
+	// download for everything else (including SVG/HTML) to prevent script execution.
+	switch ct {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		w.Header().Set("Content-Type", ct)
+	default:
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	}
+	http.ServeFile(w, r, target)
+}
+
+func detectUploadedContentType(path, name string) string {
+	f, err := os.Open(path)
+	if err == nil {
+		defer f.Close()
+		var buf [512]byte
+		n, _ := io.ReadFull(f, buf[:])
+		if n > 0 {
+			ct := http.DetectContentType(buf[:n])
+			if ct != "application/octet-stream" {
+				return ct
+			}
+		}
+	}
+	if extCT := mime.TypeByExtension(filepath.Ext(name)); extCT != "" {
+		if semi := strings.IndexByte(extCT, ';'); semi > 0 {
+			extCT = strings.TrimSpace(extCT[:semi])
+		}
+		return extCT
+	}
+	return "application/octet-stream"
 }
 
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
@@ -133,9 +223,9 @@ func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) stri
 	}
 	var b strings.Builder
 	b.WriteString(msg)
-	b.WriteString("\n\n【用户上传的附件】(绝对路径，需要时用 Read/Bash 查看)：")
+	b.WriteString("\n\n[User-Uploaded Attachments] (absolute paths; inspect with Read/Bash if needed):")
 	for _, a := range atts {
-		fmt.Fprintf(&b, "\n- %s（%s）", filepath.Join(baseDir, a.Path), humanBytes(a.Size))
+		fmt.Fprintf(&b, "\n- %s (%s)", filepath.Join(baseDir, a.Path), humanBytes(a.Size))
 	}
 	return b.String()
 }

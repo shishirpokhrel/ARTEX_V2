@@ -11,28 +11,30 @@ import (
 	"time"
 )
 
-// Repo 是发布源。写死而不是做成配置项：更新源可配等于给任何能改配置的人一条
-// 远程代码执行通道，对一个渗透测试平台来说这个口子开不得。
+// Repo is the release source. Hardcoded rather than configurable: making the update
+// source configurable would give anyone who can alter configuration a remote code
+// execution channel, which is unacceptable for a pentest platform.
 const Repo = "Hinln/ARTEX"
 
-// GitHubTokenEnv 只由后端进程读取，不通过前端或配置 API 传递令牌。
+// GitHubTokenEnv is read only by the backend process; tokens are never passed
+// through the frontend or configuration API.
 const GitHubTokenEnv = "ARTEX_UPDATE_GITHUB_TOKEN"
 
-// latestURL 是 GitHub 的"最新正式版"接口。它会自动跳过 prerelease 和 draft。
+// latestURL is GitHub's "latest formal release" endpoint, which skips prereleases and drafts.
 const latestURL = "https://api.github.com/repos/" + Repo + "/releases/latest"
 
-// allowedHosts 限定升级链路能访问的域名。配合下面的 checkRedirect，
-// 任何一跳被重定向到名单外的主机都会直接失败——这是防止 DNS 污染 / 中间人
-// 把二进制换掉的第一道闸门，第二道是 SHA256SUMS 比对。
+// allowedHosts restricts the domains accessible during the update flow. Combined with
+// checkRedirect below, any hop redirecting outside this allowlist fails immediately—the
+// first gate against DNS poisoning or MITM binary replacement, with SHA256SUMS as the second.
 var allowedHosts = map[string]bool{
 	"api.github.com":                       true,
 	"github.com":                           true,
-	"objects.githubusercontent.com":        true, // release 资产实际落地的对象存储
+	"objects.githubusercontent.com":        true, // object storage backing release assets
 	"release-assets.githubusercontent.com": true,
 	"raw.githubusercontent.com":            true,
 }
 
-// Release 是 GitHub Release 里我们关心的字段。
+// Release holds the GitHub Release fields we care about.
 type Release struct {
 	TagName     string    `json:"tag_name"`
 	Name        string    `json:"name"`
@@ -44,7 +46,7 @@ type Release struct {
 	Assets      []Asset   `json:"assets"`
 }
 
-// Asset 是 Release 上挂的一个文件。
+// Asset represents a file attached to a Release.
 type Asset struct {
 	Name   string `json:"name"`
 	URL    string `json:"browser_download_url"`
@@ -52,7 +54,7 @@ type Asset struct {
 	Size   int64  `json:"size"`
 }
 
-// 私有仓库的附件需通过 Release Asset API 携带认证下载。
+// Private repository assets must be downloaded with authentication via the Release Asset API.
 func (a Asset) downloadURL() string {
 	if a.APIURL != "" {
 		return a.APIURL
@@ -60,8 +62,9 @@ func (a Asset) downloadURL() string {
 	return a.URL
 }
 
-// setUpdateAuth 仅向固定发布仓库的 HTTPS API 发送令牌。附件重定向到
-// GitHub 对象存储时使用签名 URL，不得把 Authorization 一并转发。
+// setUpdateAuth sends the token only to the pinned release repository's HTTPS API.
+// When assets redirect to GitHub object storage using a signed URL, Authorization
+// must not be forwarded.
 func setUpdateAuth(req *http.Request) {
 	req.Header.Del("Authorization")
 	u := req.URL
@@ -75,10 +78,10 @@ func setUpdateAuth(req *http.Request) {
 	}
 }
 
-// NewClient 构造一个只认 GitHub 域名的 HTTP 客户端。proxy 为空则直连。
+// NewClient constructs an HTTP client that only trusts GitHub domains. An empty proxy connects directly.
 //
-// 刻意不复用默认 Transport：升级链路必须强制走 TLS 且校验证书，不能被别处
-// 设置的 InsecureSkipVerify 之类影响到。
+// Deliberately avoids reusing the default Transport: the update path must enforce TLS
+// and certificate verification without being affected by settings like InsecureSkipVerify elsewhere.
 func NewClient(proxy string) *http.Client {
 	tr := &http.Transport{
 		ForceAttemptHTTP2:   true,
@@ -91,10 +94,10 @@ func NewClient(proxy string) *http.Client {
 	}
 	return &http.Client{
 		Transport: tr,
-		Timeout:   30 * time.Minute, // 下载整包，不能按请求级超时卡死
+		Timeout:   30 * time.Minute, // full-archive download; must not time out at per-request defaults
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
-				return fmt.Errorf("重定向次数过多")
+				return fmt.Errorf("too many redirects")
 			}
 			if err := checkURL(req.URL); err != nil {
 				return err
@@ -105,18 +108,18 @@ func NewClient(proxy string) *http.Client {
 	}
 }
 
-// checkURL 强制 https + 域名白名单。
+// checkURL enforces HTTPS and the domain allowlist.
 func checkURL(u *url.URL) error {
 	if u.Scheme != "https" {
-		return fmt.Errorf("拒绝非 HTTPS 地址: %s", u.Scheme+"://"+u.Host)
+		return fmt.Errorf("non-HTTPS URL rejected: %s", u.Scheme+"://"+u.Host)
 	}
 	if !allowedHosts[strings.ToLower(u.Hostname())] {
-		return fmt.Errorf("拒绝非 GitHub 域名: %s", u.Hostname())
+		return fmt.Errorf("non-GitHub domain rejected: %s", u.Hostname())
 	}
 	return nil
 }
 
-// FetchLatest 查询最新正式版。
+// FetchLatest queries the latest formal release.
 func FetchLatest(ctx context.Context, c *http.Client) (*Release, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
 	if err != nil {
@@ -131,40 +134,40 @@ func FetchLatest(ctx context.Context, c *http.Client) (*Release, error) {
 
 	resp, err := c.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("访问 GitHub 失败（可在系统设置里配置全局代理）: %w", err)
+		return nil, fmt.Errorf("failed to reach GitHub (you can configure a global proxy in System Settings): %w", err)
 	}
 	defer resp.Body.Close()
 
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
-		return nil, fmt.Errorf("GitHub 认证失败，请检查后端环境变量 %s", GitHubTokenEnv)
+		return nil, fmt.Errorf("GitHub authentication failed; please check the backend environment variable %s", GitHubTokenEnv)
 	case resp.StatusCode == http.StatusForbidden:
-		return nil, fmt.Errorf("GitHub 拒绝访问：请检查令牌的仓库 Contents 读取权限或 API 限额")
+		return nil, fmt.Errorf("GitHub access denied: check the token's repository Contents read permission or API quota")
 	case resp.StatusCode == http.StatusTooManyRequests:
-		return nil, fmt.Errorf("GitHub 接口限流，请稍后再试")
+		return nil, fmt.Errorf("GitHub API rate limit exceeded; please try again later")
 	case resp.StatusCode == http.StatusNotFound:
-		return nil, fmt.Errorf("仓库 %s 不可访问或尚未发布正式版本；私有仓库请在后端设置 %s（需 Contents 读取权限）", Repo, GitHubTokenEnv)
+		return nil, fmt.Errorf("repository %s is inaccessible or has no formal releases yet; for private repositories, set %s on the backend (requires Contents read permission)", Repo, GitHubTokenEnv)
 	case resp.StatusCode != http.StatusOK:
-		return nil, fmt.Errorf("GitHub 返回 %d", resp.StatusCode)
+		return nil, fmt.Errorf("GitHub returned %d", resp.StatusCode)
 	}
 
 	var rel Release
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("解析 Release 失败: %w", err)
+		return nil, fmt.Errorf("failed to parse Release: %w", err)
 	}
 	if strings.TrimSpace(rel.TagName) == "" {
-		return nil, fmt.Errorf("Release 缺少 tag")
+		return nil, fmt.Errorf("Release is missing tag")
 	}
 	return &rel, nil
 }
 
-// AssetName 返回当前平台对应的发布包名，与 build.sh 的 package_binary 保持一致：
-// artex-<版本>-<os>-<arch>.zip（版本号不带 v 前缀）。
+// AssetName returns the release archive name for the current platform, matching
+// package_binary in build.sh: artex-<version>-<os>-<arch>.zip (version without the v prefix).
 func AssetName(tag, goos, goarch string) string {
 	return fmt.Sprintf("artex-%s-%s-%s.zip", strings.TrimPrefix(tag, "v"), goos, goarch)
 }
 
-// FindAsset 在 Release 里按名字找资产。
+// FindAsset searches for an asset by name in the Release.
 func (r *Release) FindAsset(name string) (Asset, bool) {
 	for _, a := range r.Assets {
 		if strings.EqualFold(a.Name, name) {
