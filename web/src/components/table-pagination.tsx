@@ -7,6 +7,7 @@ import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Pagination, PaginationContent, PaginationEllipsis, PaginationItem } from "@/components/ui/pagination";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { t } from "@/i18n";
 
 interface TablePaginationProps {
   page: number; // 1-based
@@ -51,12 +52,12 @@ export function TablePagination({
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 lg:px-6">
-      <div className="text-muted-foreground flex items-center gap-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
         <Select value={String(pageSize)} onValueChange={(v) => onPageSizeChange(Number(v))}>
-          <SelectTrigger size="sm" className="h-7 w-16">
+          <SelectTrigger size="sm" className="h-7 w-16" aria-label={t("Rows per page")}>
             <SelectValue />
           </SelectTrigger>
-          <SelectContent>
+          <SelectContent position="popper">
             {pageSizeOptions.map((s) => (
               <SelectItem key={s} value={String(s)}>
                 {s}
@@ -64,28 +65,27 @@ export function TablePagination({
             ))}
           </SelectContent>
         </Select>
-        <span>per page</span>
+        <span>{t("per page")}</span>
         {total > 0 ? (
-          <span className="tabular-nums">
-            {from}–{to} of {total}
-          </span>
+          <span className="tabular-nums">{t("{from}–{to} / {total} total", { from, to, total })}</span>
         ) : (
-          <span>0 total</span>
+          <span>{t("{total} total", { total: 0 })}</span>
         )}
       </div>
 
       {totalPages > 1 && (
         <Pagination className="mx-0 w-auto justify-end">
-          <PaginationContent>
+          <PaginationContent className="flex-wrap justify-end">
             <PaginationItem>
               <Button
+                type="button"
                 variant="ghost"
                 size="icon-sm"
                 disabled={safePage === 1}
                 onClick={() => onPageChange(safePage - 1)}
-                aria-label="Previous page"
+                aria-label={t("Previous page")}
               >
-                <ChevronLeftIcon className="size-4" />
+                <ChevronLeftIcon className="size-4 rtl:rotate-180" />
               </Button>
             </PaginationItem>
             {pageWindows(safePage, totalPages).map((p, i) =>
@@ -96,8 +96,10 @@ export function TablePagination({
               ) : (
                 <PaginationItem key={p}>
                   <Button
+                    type="button"
                     variant={p === safePage ? "outline" : "ghost"}
                     size="icon-sm"
+                    className="w-auto min-w-7 px-1"
                     onClick={() => onPageChange(p)}
                     aria-current={p === safePage ? "page" : undefined}
                   >
@@ -108,13 +110,14 @@ export function TablePagination({
             )}
             <PaginationItem>
               <Button
+                type="button"
                 variant="ghost"
                 size="icon-sm"
                 disabled={safePage === totalPages}
                 onClick={() => onPageChange(safePage + 1)}
-                aria-label="Next page"
+                aria-label={t("Next page")}
               >
-                <ChevronRightIcon className="size-4" />
+                <ChevronRightIcon className="size-4 rtl:rotate-180" />
               </Button>
             </PaginationItem>
           </PaginationContent>

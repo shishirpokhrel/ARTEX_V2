@@ -21,6 +21,7 @@ import {
   TargetIcon,
 } from "lucide-react";
 
+import { DreamerFacts } from "@/components/dreamer-facts";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
@@ -28,105 +29,115 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { formatFactScopeChips, parseFactScope } from "@/lib/coverage-frontier";
+import { isUnverifiedFact } from "@/lib/dreamer";
+import { setVisibleInterval } from "@/lib/polling";
 import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
 import type { Edge, ExploreKind, FindingAsset, NewAssetType, TaskNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import {
+  type BroadcastFeedContent,
+  broadcastTabReducer,
+  initialBroadcastTabState,
+} from "../_state/broadcast-tab.reducer";
 
 const PAGE_SIZES = [20, 50, 100];
 const POLL_MS = 8000;
 
 type KindMeta = { label: string; icon: LucideIcon; dot: string; chip: string };
 
-// Broadcast feed's own display metadata. Intentionally separate from the exploration graph: the graph uses
-// a topology view (node cards, edge colors), while the broadcast uses a stream view (timeline rows).
-// Each has different information density and color needs, making independent evolution easier.
+// The broadcast board's own display metadata, deliberately not reusing the exploration graph's copy: the graph is a topology view (node cards, edge colors),
+// the broadcast a stream view (timeline rows); the two differ in information density and color needs, so they evolve separately.
 const KIND_META: Record<string, KindMeta> = {
   begin: {
-    label: "Origin",
+    label: t("Start"),
     icon: FlagIcon,
     dot: "bg-slate-500",
     chip: "bg-slate-500/15 text-slate-600 dark:text-slate-300",
   },
   task: {
-    label: "Root Task",
+    label: t("Root task"),
     icon: FlagIcon,
     dot: "bg-slate-500",
     chip: "bg-slate-500/15 text-slate-600 dark:text-slate-300",
   },
   goal: {
-    label: "Goal",
+    label: t("Goal"),
     icon: TargetIcon,
     dot: "bg-emerald-500",
     chip: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
   },
   intent: {
-    label: "Intent",
+    label: t("Intent"),
     icon: CompassIcon,
     dot: "bg-blue-500",
     chip: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
   },
   fact: {
-    label: "Fact",
+    label: t("Fact"),
     icon: FlaskConicalIcon,
     dot: "bg-amber-500",
     chip: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
   },
   finding: {
-    label: "Vulnerability",
+    label: t("Vulnerability"),
     icon: BugIcon,
     dot: "bg-rose-500",
     chip: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
   },
   hint: {
-    label: "Hint",
+    label: t("Hint"),
     icon: LightbulbIcon,
     dot: "bg-violet-500",
     chip: "bg-violet-500/15 text-violet-600 dark:text-violet-400",
   },
   digest: {
-    label: "Digest",
+    label: t("Digest"),
     icon: LayersIcon,
     dot: "bg-teal-500",
     chip: "bg-teal-500/15 text-teal-600 dark:text-teal-400",
   },
 };
 
-// Filterable kinds. Origin (fact/state=origin) is not listed separately; it is filtered along with "Fact".
+// Filterable kinds. The start (fact/state=origin) is not listed separately; it is filtered together with "Fact".
 const FILTER_KINDS: ExploreKind[] = ["goal", "intent", "fact", "finding", "hint", "digest"];
 
 const REL_LABEL: Record<string, string> = {
-  spawns: "Spawns",
-  derived_from: "Intent Chain",
-  yields: "Yields",
-  proves: "Proves",
-  covers: "Digest",
+  spawns: t("Spawns"),
+  derived_from: t("Intent chain"),
+  yields: t("Yields"),
+  proves: t("Proves"),
+  covers: t("Compresses"),
 };
 
-// Status semantics for goal / intent come from the global status table (StatusBadge); statuses for
-// other kinds only appear in the graph and broadcast, so we define them here.
+// State semantics for goal / intent come from the global status table (StatusBadge); the other kinds' states only
+// appear in the graph and broadcast, so they are defined here.
 const STATE_META: Record<string, Record<string, { label: string; tone: Tone }>> = {
   fact: {
-    origin: { label: "Origin", tone: "slate" },
-    confirmed: { label: "Confirmed", tone: "green" },
-    dismissed: { label: "Dismissed", tone: "slate" },
+    origin: { label: t("Start"), tone: "slate" },
+    unverified: { label: t("Unverified"), tone: "amber" },
+    confirmed: { label: t("Confirmed"), tone: "green" },
+    dismissed: { label: t("Dismissed"), tone: "slate" },
   },
   finding: {
-    confirmed: { label: "Confirmed", tone: "red" },
-    dismissed: { label: "Dismissed", tone: "slate" },
+    confirmed: { label: t("Confirmed"), tone: "red" },
+    dismissed: { label: t("Excluded"), tone: "slate" },
   },
   hint: {
-    active: { label: "Pending", tone: "violet" },
-    consumed: { label: "Adopted", tone: "slate" },
+    active: { label: t("Pending adoption"), tone: "violet" },
+    consumed: { label: t("Adopted"), tone: "slate" },
   },
   digest: {
-    active: { label: "Active", tone: "green" },
-    superseded: { label: "Superseded", tone: "slate" },
+    active: { label: t("Active"), tone: "green" },
+    superseded: { label: t("Superseded"), tone: "slate" },
   },
 };
 
-// The task root is a fact with state=origin, displayed as "Origin" in the broadcast.
+// The task root is a fact with state=origin, shown as "Start" in the broadcast.
 function viewKind(n: TaskNode): string {
   return n.type === "fact" && n.state === "origin" ? "begin" : n.type;
 }
@@ -153,14 +164,14 @@ function summaryOf(n: TaskNode): string {
         if (typeof v === "string" && v.trim()) return v;
       }
     } catch {
-      return raw; // Non-JSON payload: broadcast as-is
+      return raw; // non-JSON payload: broadcast as-is
     }
   }
   return raw;
 }
 
 function prettyPayload(raw?: string): string {
-  if (!raw?.trim()) return "(No payload)";
+  if (!raw?.trim()) return t("(no payload)");
   try {
     return JSON.stringify(JSON.parse(raw), null, 2);
   } catch {
@@ -171,14 +182,14 @@ function prettyPayload(raw?: string): string {
 function relTime(ts: number, now: number): string {
   if (!now || !ts) return "";
   const sec = Math.max(0, (now - ts) / 1000);
-  if (sec < 60) return "Just now";
-  if (sec < 3600) return `${Math.floor(sec / 60)} min ago`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)} hr ago`;
-  return `${Math.floor(sec / 86400)}d ago`;
+  if (sec < 60) return t("just now");
+  if (sec < 3600) return t("{count} minutes ago", { count: Math.floor(sec / 60) });
+  if (sec < 86400) return t("{count} hours ago", { count: Math.floor(sec / 3600) });
+  return t("{count} days ago", { count: Math.floor(sec / 86400) });
 }
 
-const dayFmt = new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", weekday: "short" });
-const clockFmt = new Intl.DateTimeFormat("en-US", {
+const dayFmt = new Intl.DateTimeFormat(intlLocale, { month: "long", day: "numeric", weekday: "short" });
+const clockFmt = new Intl.DateTimeFormat(intlLocale, {
   hour: "2-digit",
   minute: "2-digit",
   second: "2-digit",
@@ -188,7 +199,7 @@ const clockFmt = new Intl.DateTimeFormat("en-US", {
 function NodeStateBadge({ node }: { node: TaskNode }) {
   if (node.type === "goal") return <StatusBadge domain="goal" value={node.state} dot />;
   if (node.type === "intent") return <StatusBadge domain="intent" value={node.state} dot />;
-  const meta = STATE_META[node.type]?.[node.state];
+  const meta = STATE_META[node.type]?.[isUnverifiedFact(node) ? "unverified" : node.state];
   if (!meta) return null;
   return (
     <span
@@ -210,17 +221,18 @@ function KindChip({ kind }: { kind: string }) {
   );
 }
 
-// Assets anchored to the node: type label + recognizable text. Data is delivered with the broadcast page
-// (node id → assets) and displayed directly on expand without extra requests.
+// Assets anchored to a node: type label + identifiable text. The data ships with the broadcast page (node id → assets),
+// and is shown on expand without extra requests.
 function AssetList({ assets, dense = false }: { assets: FindingAsset[]; dense?: boolean }) {
   if (assets.length === 0) return null;
   return (
     <div>
-      <div className="mb-1.5 text-xs font-medium text-muted-foreground">Involved Assets · {assets.length}</div>
+      <div className="mb-1.5 text-xs font-medium text-muted-foreground">
+        {t("Assets involved · {count}", { count: assets.length })}
+      </div>
       <ul className="flex flex-wrap gap-1.5">
         {assets.map((a) => {
-          // At runtime, a.type may not be covered by the label map; fall back to raw string.
-          // Cast type so the fallback isn't flagged as redundant.
+          // At runtime a.type may be a kind not covered by the label table; fall back to the raw string. The type cast keeps the fallback from being flagged as redundant.
           const typeLabel =
             (taskAssetTypeLabel as (t: NewAssetType) => string | undefined)(a.type as NewAssetType) || a.type;
           return (
@@ -242,8 +254,8 @@ function AssetList({ assets, dense = false }: { assets: FindingAsset[]; dense?: 
   );
 }
 
-// Hover card shown over upstream/downstream items: type/state/source/time + summary + payload snippet + involved assets.
-// Data comes from refs already fetched with this page; no extra request needed since the broadcast API includes neighbor nodes.
+// Node card shown when hovering an upstream/downstream entry: type/state/source/time + summary + payload snippet + involved assets.
+// Data comes from refs already fetched on this page — the broadcast API returns neighbor nodes in full.
 function RelatedNodeCard({ node, assets }: { node: TaskNode; assets: FindingAsset[] }) {
   const kind = viewKind(node);
   const meta = KIND_META[kind] ?? KIND_META.fact;
@@ -260,11 +272,11 @@ function RelatedNodeCard({ node, assets }: { node: TaskNode; assets: FindingAsse
         )}
       </div>
       <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-        <span>Type {meta.label}</span>
-        <span>Source {node.origin || "system"}</span>
-        <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("en-US")}</span>
+        <span>{t("Type {type}", { type: meta.label })}</span>
+        <span>{t("Source {source}", { source: node.origin || "system" })}</span>
+        <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString(intlLocale)}</span>
       </div>
-      <p className="line-clamp-4 text-xs break-words">{summary || "(No summary)"}</p>
+      <p className="line-clamp-4 text-xs break-words">{summary || t("(no summary)")}</p>
       <AssetList assets={assets} dense />
       <pre className="max-h-40 overflow-auto rounded border bg-muted/40 p-2 font-mono text-[11px] whitespace-pre-wrap">
         {prettyPayload(node.payload)}
@@ -273,7 +285,7 @@ function RelatedNodeCard({ node, assets }: { node: TaskNode; assets: FindingAsse
   );
 }
 
-// Upstream/downstream items for a broadcast entry: upstream = edges pointing to this node, downstream = edges pointing out from this node.
+// Upstream/downstream of a broadcast entry: upstream = edges pointing to this node, downstream = edges this node points out.
 function RelatedList({
   title,
   rows,
@@ -302,10 +314,10 @@ function RelatedList({
                   <HoverCardTrigger asChild>
                     <button
                       type="button"
-                      className="flex min-w-0 cursor-help items-center gap-2 text-left hover:underline"
+                      className="flex min-w-0 cursor-help items-center gap-2 text-start hover:underline"
                     >
                       <KindChip kind={viewKind(node)} />
-                      <span className="truncate">{summaryOf(node) || `Node #${node.id}`}</span>
+                      <span className="truncate">{summaryOf(node) || t("Node #{id}", { id: node.id })}</span>
                     </button>
                   </HoverCardTrigger>
                   <HoverCardContent align="start" className="w-96">
@@ -313,7 +325,7 @@ function RelatedList({
                   </HoverCardContent>
                 </HoverCard>
               ) : (
-                <span className="text-muted-foreground">Node #{row.id}</span>
+                <span className="text-muted-foreground">{t("Node #{id}", { id: row.id })}</span>
               )}
             </li>
           );
@@ -344,18 +356,20 @@ function BroadcastRow({
   const Icon = meta.icon;
   const ts = Date.parse(node.ts);
   const summary = summaryOf(node);
+  const factScope = kind === "fact" ? parseFactScope(node.payload) : { scope: null, warning: null };
+  const factScopeChips = factScope.scope ? formatFactScopeChips(factScope.scope) : [];
   const upstream = edges.filter((e) => e.dst === node.id).map((e) => ({ rel: e.rel, id: e.src }));
   const downstream = edges.filter((e) => e.src === node.id).map((e) => ({ rel: e.rel, id: e.dst }));
 
   return (
     <div className={cn("relative grid grid-cols-[4.5rem_1.75rem_1fr] gap-x-2", fresh && "bg-primary/5")}>
       {/* Time column */}
-      <div className="py-3 text-right text-xs text-muted-foreground tabular-nums">
+      <div className="py-3 text-end text-xs text-muted-foreground tabular-nums">
         <div>{Number.isNaN(ts) ? "--:--:--" : clockFmt.format(ts)}</div>
         <div className="text-[11px] opacity-70">{relTime(ts, now)}</div>
       </div>
 
-      {/* Timeline: vertical line + kind dot */}
+      {/* Timeline: vertical line + type dot */}
       <div className="relative flex justify-center">
         <span className="absolute inset-y-0 w-px bg-border" />
         <span
@@ -369,11 +383,11 @@ function BroadcastRow({
       </div>
 
       {/* Content column */}
-      <div className="min-w-0 border-b py-3 pr-1 last:border-b-0">
+      <div className="min-w-0 border-b py-3 pe-1 last:border-b-0">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="flex w-full min-w-0 items-start gap-2 text-left"
+          className="flex w-full min-w-0 items-start gap-2 text-start"
         >
           <ChevronRightIcon
             className={cn("mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")}
@@ -388,36 +402,56 @@ function BroadcastRow({
               )}
               {fresh && (
                 <span className="rounded bg-primary px-1.5 py-0.5 text-[10px] font-semibold text-primary-foreground">
-                  New
+                  {t("New")}
                 </span>
               )}
-              <span className="ml-auto shrink-0 text-xs text-muted-foreground">{node.origin || "system"}</span>
+              <span className="ms-auto shrink-0 text-xs text-muted-foreground">{node.origin || "system"}</span>
             </div>
-            <p className={cn("mt-1 text-sm", !open && "line-clamp-2")}>{summary || `Node #${node.id}`}</p>
+            <p className={cn("mt-1 text-sm", !open && "line-clamp-2")}>{summary || t("Node #{id}", { id: node.id })}</p>
+            {(factScopeChips.length > 0 || factScope.warning) && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                {factScopeChips.map((chip) => (
+                  <span
+                    key={chip}
+                    className="rounded border bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                  >
+                    {chip}
+                  </span>
+                ))}
+                {factScope.warning && (
+                  <span
+                    title={factScope.warning}
+                    className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    {t("Unscoped negative")}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </button>
 
         {open && (
-          <div className="mt-2 ml-5 flex flex-col gap-3 rounded-md border bg-muted/30 p-3">
+          <div className="mt-2 ms-5 flex flex-col gap-3 rounded-md border bg-muted/30 p-3">
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
               <span>
-                Node <code className="font-mono">#{node.id}</code>
+                {t("Node")} <code className="font-mono">#{node.id}</code>
               </span>
-              <span>Type {meta.label}</span>
-              <span>Source {node.origin || "system"}</span>
-              <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("en-US")}</span>
+              <span>{t("Type {type}", { type: meta.label })}</span>
+              <span>{t("Source {source}", { source: node.origin || "system" })}</span>
+              <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString(intlLocale)}</span>
             </div>
             {node.state === "deleted" && node.delete_reason && (
               <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs">
-                <span className="font-medium text-destructive">Deletion Reason</span>
-                <span className="ml-2 break-words text-muted-foreground">{node.delete_reason}</span>
+                <span className="font-medium text-destructive">{t("Deletion reason")}</span>
+                <span className="ms-2 break-words text-muted-foreground">{node.delete_reason}</span>
               </div>
             )}
             <AssetList assets={assets[node.id] ?? []} />
             {(upstream.length > 0 || downstream.length > 0) && (
               <div className="flex flex-col gap-3 sm:flex-row">
-                <RelatedList title="Upstream · Derived From" rows={upstream} refs={refs} assets={assets} />
-                <RelatedList title="Downstream · Produced" rows={downstream} refs={refs} assets={assets} />
+                <RelatedList title={t("Upstream · comes from these")} rows={upstream} refs={refs} assets={assets} />
+                <RelatedList title={t("Downstream · produced by this")} rows={downstream} refs={refs} assets={assets} />
               </div>
             )}
             <div>
@@ -434,86 +468,71 @@ function BroadcastRow({
 }
 
 export function BroadcastTab({ taskId }: { taskId: string }) {
-  const [kinds, setKinds] = React.useState<ExploreKind[]>([]);
-  const [queryInput, setQueryInput] = React.useState("");
-  const [query, setQuery] = React.useState("");
-  const [order, setOrder] = React.useState<"asc" | "desc">("desc");
-  const [page, setPage] = React.useState(1);
-  const [size, setSize] = React.useState(20);
-  const [live, setLive] = React.useState(true);
-
-  const [items, setItems] = React.useState<TaskNode[]>([]);
-  const [edges, setEdges] = React.useState<Edge[]>([]);
-  const [refs, setRefs] = React.useState<Record<string, TaskNode>>({});
-  const [assets, setAssets] = React.useState<Record<string, FindingAsset[]>>({});
-  const [total, setTotal] = React.useState(0);
-  const [loaded, setLoaded] = React.useState(false);
-  const [freshIDs, setFreshIDs] = React.useState<Set<string>>(new Set());
-  const [pending, setPending] = React.useState(0);
-  const [now, setNow] = React.useState(0);
+  const [state, dispatch] = React.useReducer(broadcastTabReducer, initialBroadcastTabState);
+  const { filters, pagination, live, feed, now } = state;
+  const { kinds, queryInput, query, order } = filters;
+  const { page, size } = pagination;
+  const { items, edges, refs, assets, total, loaded, freshIDs, pending } = feed;
 
   const seenRef = React.useRef<Set<string>>(new Set());
   const baselineRef = React.useRef<number | null>(null);
   const streamRef = React.useRef("");
-  // Only "page 1, newest first" is the true live view; polling elsewhere only updates the unread
-  // count without mutating the list, so content doesn't shift while paging or expanding.
+  // Only "newest-first page 1" is the real live seat; every other position only updates the unread count,
+  // leaving the list alone so content does not shift under pagination/expand.
   const atLive = page === 1 && order === "desc";
 
   React.useEffect(() => {
-    setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 30000);
+    dispatch({ type: "ticked", now: Date.now() });
+    const t = setInterval(() => dispatch({ type: "ticked", now: Date.now() }), 30000);
     return () => clearInterval(t);
   }, []);
 
-  // Input debounce: wait 300ms after typing stops before querying, and reset to page 1.
+  // Input debounce: the query fires 300ms after typing stops, and returns to page 1.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the reducer reads the latest input; re-arm on every keystroke.
   React.useEffect(() => {
-    const t = setTimeout(() => {
-      setQuery(queryInput);
-      setPage(1);
-    }, 300);
+    const t = setTimeout(() => dispatch({ type: "queryDebounced" }), 300);
     return () => clearTimeout(t);
   }, [queryInput]);
 
   React.useEffect(() => {
     let alive = true;
-    let rendered = false; // Whether this query has rendered content at least once
-    // Changing task/filter/sort = switching to a new broadcast stream: clear "New" markers and unread
-    // baseline. Changing pages does not switch streams, otherwise returning to live would have no unread baseline.
+    let rendered = false; // whether this query has already rendered its content
+    // Switching task/filters/sort = switching to a different broadcast stream: clear "new" marks and the unread baseline. Paging is not a stream switch,
+    // otherwise there would be no unread count to compute when returning to the latest.
     const stream = `${taskId}|${kinds.join(",")}|${query}|${order}`;
     if (streamRef.current !== stream) {
       streamRef.current = stream;
       seenRef.current = new Set();
       baselineRef.current = null;
-      setPending(0);
+      dispatch({ type: "streamReset" });
     }
     const load = () =>
       api
         .explorationNodes(taskId, { page, size, kinds, q: query, order })
         .then((r) => {
           if (!alive) return;
-          // Always refresh in live view; elsewhere render only once, and subsequent polls only update the unread count.
+          // The live seat refreshes every round; other positions render only the first time, then polls just update the unread count.
+          let content: BroadcastFeedContent | null = null;
           if (atLive || !rendered) {
             rendered = true;
-            setItems(r.items);
-            setEdges(r.edges);
-            setRefs(r.refs);
-            setAssets(r.assets);
+            content = { items: r.items, edges: r.edges, refs: r.refs, assets: r.assets };
           }
-          setTotal(r.total);
+          let freshIDs: Set<string> | null = null;
+          let pending: number;
           if (atLive) {
             const seen = seenRef.current;
-            setFreshIDs(seen.size === 0 ? new Set() : new Set(r.items.filter((n) => !seen.has(n.id)).map((n) => n.id)));
+            freshIDs = seen.size === 0 ? new Set() : new Set(r.items.filter((n) => !seen.has(n.id)).map((n) => n.id));
             seenRef.current = new Set(r.items.map((n) => n.id));
             baselineRef.current = r.total;
-            setPending(0);
+            pending = 0;
           } else {
             const base = baselineRef.current;
-            setPending(base === null ? 0 : Math.max(0, r.total - base));
+            pending = base === null ? 0 : Math.max(0, r.total - base);
           }
-          setLoaded(true);
+          dispatch({ type: "feedLoaded", total: r.total, content, freshIDs, pending });
         })
         .catch(() => {
-          // Polling is best-effort: keep previous broadcast content and retry automatically on next tick.
+          // Polling is best-effort: keep the last successful broadcast content and retry automatically next round.
         });
     void load();
     if (!live) {
@@ -521,26 +540,15 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         alive = false;
       };
     }
-    const timer = setInterval(load, POLL_MS);
+    const stopPolling = setVisibleInterval(load, POLL_MS);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stopPolling();
     };
   }, [taskId, page, size, kinds, query, order, live, atLive]);
 
-  const toggleKind = (kind: ExploreKind) => {
-    setKinds((cur) => (cur.includes(kind) ? cur.filter((k) => k !== kind) : [...cur, kind]));
-    setPage(1);
-  };
-
-  const backToLive = () => {
-    setPage(1);
-    setOrder("desc");
-    setPending(0);
-  };
-
-  // Server refs only include neighbors not on the current page; references between nodes on the same
-  // page fall back to items, otherwise mutual references degrade to plain "Node #id".
+  // Server-side refs only fill in "neighbors not on this page"; references between same-page nodes must fall back to items,
+  // otherwise adjacent broadcasts referencing each other degrade to a bare "Node #id".
   const nodeIndex = React.useMemo(() => {
     const idx: Record<string, TaskNode> = { ...refs };
     for (const n of items) idx[n.id] = n;
@@ -551,16 +559,16 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   const start = total === 0 ? 0 : (page - 1) * size + 1;
   const end = (page - 1) * size + items.length;
 
-  // Clamp out-of-range page numbers when switching tasks or filters reduces total items.
+  // When switching tasks or filters shrinks the count, pull the page number back in bounds.
   React.useEffect(() => {
-    if (page > pageCount) setPage(pageCount);
+    if (page > pageCount) dispatch({ type: "pageClamped", pageCount });
   }, [page, pageCount]);
 
-  // Group by day: break the broadcast stream by date so long tasks stay easy to orient when paging.
+  // Group by day: the stream breaks at date boundaries, so paging a long task still shows which day things happened.
   const groups: Array<{ day: string; rows: TaskNode[] }> = [];
   for (const node of items) {
     const ts = Date.parse(node.ts);
-    const day = Number.isNaN(ts) ? "Unknown Date" : dayFmt.format(ts);
+    const day = Number.isNaN(ts) ? t("Unknown date") : dayFmt.format(ts);
     const last = groups[groups.length - 1];
     if (last && last.day === day) last.rows.push(node);
     else groups.push({ day, rows: [node] });
@@ -571,13 +579,13 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5">
         <div className="relative w-full sm:w-64">
-          <SearchIcon className="absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <SearchIcon className="absolute top-1/2 start-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
             value={queryInput}
-            onChange={(e) => setQueryInput(e.target.value)}
-            placeholder="Search content / source / node ID"
-            className="h-8 pl-8"
-            aria-label="Search broadcasts"
+            onChange={(e) => dispatch({ type: "queryInputChanged", queryInput: e.target.value })}
+            placeholder={t("Search content / source / node id")}
+            className="h-8 ps-8"
+            aria-label={t("Search broadcasts")}
           />
         </div>
         <div className="flex flex-wrap items-center gap-1">
@@ -588,7 +596,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
               <button
                 key={kind}
                 type="button"
-                onClick={() => toggleKind(kind)}
+                onClick={() => dispatch({ type: "kindToggled", kind })}
                 aria-pressed={active}
                 className={cn(
                   "rounded-md border px-2 py-0.5 text-xs font-medium transition-colors",
@@ -605,54 +613,56 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
               size="sm"
               className="h-7 px-2 text-xs"
               onClick={() => {
-                setKinds([]);
-                setPage(1);
+                dispatch({ type: "kindsCleared" });
               }}
             >
-              Clear
+              {t("Clear")}
             </Button>
           )}
         </div>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ms-auto flex items-center gap-2">
           <Button
             variant="outline"
             size="sm"
             className="h-8"
             onClick={() => {
-              setOrder((o) => (o === "desc" ? "asc" : "desc"));
-              setPage(1);
+              dispatch({ type: "orderToggled" });
             }}
             aria-label={
               order === "desc"
-                ? "Currently newest first, click to switch to oldest first"
-                : "Currently oldest first, click to switch to newest first"
+                ? t("Currently newest first; click to switch to oldest first")
+                : t("Currently oldest first; click to switch to newest first")
             }
           >
             {order === "desc" ? <ArrowDownIcon /> : <ArrowUpIcon />}
-            {order === "desc" ? "Newest First" : "Oldest First"}
+            {order === "desc" ? t("Newest first") : t("Oldest first")}
           </Button>
           <Button
             variant={live ? "outline" : "secondary"}
             size="sm"
             className="h-8"
-            onClick={() => setLive((v) => !v)}
-            aria-label={live ? "Pause auto-refresh" : "Resume auto-refresh"}
+            onClick={() => dispatch({ type: "liveToggled" })}
+            aria-label={live ? t("Pause auto-refresh") : t("Resume auto-refresh")}
           >
             {live ? <PauseIcon /> : <PlayIcon />}
-            {live ? "Auto-refresh" : "Paused"}
+            {live ? t("Auto-refresh") : t("Paused")}
           </Button>
         </div>
       </div>
 
-      {/* Unread banner when away from live view */}
+      {!query && (kinds.length === 0 || kinds.includes("fact")) && (
+        <DreamerFacts key={taskId} taskId={taskId} live={live} />
+      )}
+
+      {/* Unread hint shown when away from the live seat */}
       {!atLive && pending > 0 && (
         <button
           type="button"
-          onClick={backToLive}
+          onClick={() => dispatch({ type: "backToLive" })}
           className="flex w-full items-center justify-center gap-1.5 border-b bg-primary/10 py-1.5 text-xs font-medium text-primary hover:bg-primary/15"
         >
           <ArrowUpToLineIcon className="size-3.5" />
-          {pending > 99 ? "99+" : pending} new broadcasts · Back to latest
+          {t("{count} new broadcasts · Back to latest", { count: pending > 99 ? "99+" : pending })}
         </button>
       )}
 
@@ -666,13 +676,13 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         ) : items.length === 0 ? (
           <p className="py-10 text-center text-sm text-muted-foreground">
             {query || kinds.length > 0
-              ? "No matching broadcasts found."
-              : "No exploration nodes have been generated for this task yet."}
+              ? t("No broadcasts match the filters.")
+              : t("This task has not produced any exploration nodes yet.")}
           </p>
         ) : (
           groups.map((group) => (
             <div key={group.day}>
-              <div className="py-2 pl-[6.25rem] text-xs font-medium text-muted-foreground">{group.day}</div>
+              <div className="py-2 ps-[6.25rem] text-xs font-medium text-muted-foreground">{group.day}</div>
               {group.rows.map((node) => (
                 <BroadcastRow
                   key={node.id}
@@ -693,8 +703,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         <Select
           value={String(size)}
           onValueChange={(v) => {
-            setSize(Number(v));
-            setPage(1);
+            dispatch({ type: "pagination/sizeChanged", size: Number(v) });
           }}
         >
           <SelectTrigger size="sm" className="h-7 w-24">
@@ -704,7 +713,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
             <SelectGroup>
               {PAGE_SIZES.map((n) => (
                 <SelectItem key={n} value={String(n)}>
-                  {n} / page
+                  {t("{count} / page", { count: n })}
                 </SelectItem>
               ))}
             </SelectGroup>
@@ -713,13 +722,13 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         <span className="tabular-nums">
           {start}–{end} / {total}
         </span>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ms-auto flex items-center gap-2">
           <Button
             variant="outline"
             size="icon-sm"
             disabled={page <= 1}
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-            aria-label="Previous page"
+            onClick={() => dispatch({ type: "previousPage" })}
+            aria-label={t("Previous page")}
           >
             <ChevronLeftIcon />
           </Button>
@@ -730,8 +739,8 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
             variant="outline"
             size="icon-sm"
             disabled={page >= pageCount}
-            onClick={() => setPage((p) => Math.min(pageCount, p + 1))}
-            aria-label="Next page"
+            onClick={() => dispatch({ type: "nextPage", pageCount })}
+            aria-label={t("Next page")}
           >
             <ChevronRightIcon />
           </Button>

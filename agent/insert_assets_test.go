@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -14,11 +15,11 @@ func testDB(t *testing.T) *db.DB {
 	t.Helper()
 	dsn, _, err := db.DSN()
 	if err != nil {
-		t.Skipf("no database config (%v)", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	d, err := db.Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	return d
 }
@@ -42,7 +43,7 @@ func callInsertAssets(t *testing.T, ts *ToolSet, payload any) map[string]any {
 
 // =====================================================================
 // TestInsertAssetsSubdomainSideEffects
-// Subdomain insert -> automatically creates root_domain + IP asset, and binds domain to IP
+// subdomain insert → auto-creates root_domain + IP assets, IP binds the domain
 // =====================================================================
 func TestInsertAssetsSubdomainSideEffects(t *testing.T) {
 	d := testDB(t)
@@ -111,7 +112,7 @@ func TestInsertAssetsSubdomainSideEffects(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsMultiIPSubdomain
-// Subdomain with multiple IPs: all IPs stored in record_value[], each creating an IP asset
+// subdomain with multiple IPs: all IPs go into record_value[], each gets its own IP asset
 // =====================================================================
 func TestInsertAssetsMultiIPSubdomain(t *testing.T) {
 	d := testDB(t)
@@ -159,7 +160,7 @@ func TestInsertAssetsMultiIPSubdomain(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsHTTPServiceTechnologies
-// HTTP service insert: technologies stored and readable; when IP is present, domain and port are written to IP asset
+// HTTP service insert: technologies are stored and readable back; when an IP is present, the domain and port are written to the IP asset
 // =====================================================================
 func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 	d := testDB(t)
@@ -242,7 +243,7 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsOtherService
-// Non-HTTP service: c_segment auto-generated, IP asset includes open_ports and bound_domains
+// non-HTTP service: c_segment is auto-generated, and the IP asset gets open_ports and bound_domains
 // =====================================================================
 func TestInsertAssetsOtherService(t *testing.T) {
 	d := testDB(t)
@@ -303,7 +304,7 @@ func TestInsertAssetsOtherService(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsMixedBatch
-// Mixed batch insert: insert multiple asset types in a single call
+// mixed batch insert: multiple types in one call
 // =====================================================================
 func TestInsertAssetsMixedBatch(t *testing.T) {
 	d := testDB(t)
@@ -361,7 +362,7 @@ func TestInsertAssetsMixedBatch(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsDedup
-// Idempotent write: inserting the same asset twice returns the same ID
+// idempotent write: inserting the same asset twice returns the same ID
 // =====================================================================
 func TestInsertAssetsDedup(t *testing.T) {
 	d := testDB(t)
@@ -398,9 +399,9 @@ func TestInsertAssetsDedup(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsRejectsHostnameIPPerItem
-// A batch containing one item with a hostname in the ip field -> only that item fails,
-// the rest are stored normally, and the error includes the index and remediation so the
-// agent can self-correct on the next turn.
+// A batch with one entry whose ip holds a hostname → only that entry fails, the
+// others are stored as usual, and the error carries the index plus the fix, so
+// the agent can repair it itself next round.
 // =====================================================================
 func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 	d := testDB(t)
@@ -447,5 +448,109 @@ func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 	}
 	if stored != 0 {
 		t.Fatalf("rejected hostname still stored in assets.ip (%d rows)", stored)
+	}
+}
+
+func TestInsertAssetsRuleLoadFailure(t *testing.T) {
+	if out, refused := insertAssetsRuleLoadFailure(nil); refused || out.IsError {
+		t.Fatalf("nil error must not refuse: refused=%v IsError=%v %q", refused, out.IsError, out.Flatten())
+	}
+
+	out, refused := insertAssetsRuleLoadFailure(errors.New("sql: database is closed"))
+	text := out.Flatten()
+	if !refused || !out.IsError || !strings.Contains(text, "asset intercept rules are unavailable") {
+		t.Fatalf("want fail-closed refusal, refused=%v IsError=%v %q", refused, out.IsError, text)
+	}
+	for _, leak := range []string{"sql:", "database is closed"} {
+		if strings.Contains(text, leak) {
+			t.Fatalf("tool result leaked the load error: %q", text)
+		}
+	}
+}
+
+func TestInsertAssetsRefusesWhenInterceptRulesUnavailable(t *testing.T) {
+	d := testDB(t)
+	ts := NewToolSet(nil, "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	d.Close()
+
+	raw, err := json.Marshal(map[string]any{
+		"assets": []any{
+			map[string]any{"type": "ip", "ip": "203.0.113.50"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ts.insertAssets().Call(context.Background(), raw, nil)
+	if err != nil {
+		t.Fatalf("Call error: %v", err)
+	}
+	text := res.Flatten()
+	if !res.IsError || !strings.Contains(text, "asset intercept rules are unavailable") {
+		t.Fatalf("want fail-closed refusal, IsError=%v %q", res.IsError, text)
+	}
+	for _, leak := range []string{"sql:", "database is closed", "pq:", "connection"} {
+		if strings.Contains(strings.ToLower(text), strings.ToLower(leak)) {
+			t.Fatalf("tool result leaked the load error: %q", text)
+		}
+	}
+}
+
+// TestAssetInterceptCandidatesIPv6URLHost: a URL host that is an IPv6 literal
+// in any spelling, zone-qualified or not, is an IP candidate, so exact_ip,
+// fuzzy_ip and cidr rules see it.
+func TestAssetInterceptCandidatesIPv6URLHost(t *testing.T) {
+	for _, u := range []string{"http://[fe80::1%25eth0]:8080/x", "http://[FE80:0:0:0:0:0:0:1]/"} {
+		_, ips, _ := assetInterceptCandidates(assetInputItem{Type: "service", URL: u})
+		for _, r := range []db.AssetInterceptRule{
+			{Kind: "exact_ip", Pattern: "fe80::1", Enabled: true},
+			{Kind: "fuzzy_ip", Pattern: "fe80::1", Enabled: true},
+			{Kind: "cidr", Pattern: "fe80::/10", Enabled: true},
+		} {
+			if d := db.EvaluateAssetGate([]db.AssetInterceptRule{r}, nil, nil, ips, nil); d.Allowed {
+				t.Fatalf("URL %s: %s rule %s did not block, ips=%v", u, r.Kind, r.Pattern, ips)
+			}
+		}
+	}
+}
+
+// TestInsertAssetsFuzzyIPRuleBlocksIPv6Spellings: a fuzzy_ip block rule holds
+// for every spelling of the address it names, through the insert_assets
+// handler, both for an ip asset and for a URL host.
+func TestInsertAssetsFuzzyIPRuleBlocksIPv6Spellings(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	rule, err := d.CreateAssetInterceptRule("fuzzy_ip", "2001:db8:5e::1", "ipv6 spelling test", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteAssetInterceptRule(rule.ID)
+	defer d.Exec(`DELETE FROM assets WHERE ip ILIKE '2001:%db8:%5e:%' OR url ILIKE 'http://[2001:%db8:%5e:%'`)
+
+	ts := NewToolSet(nil, "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	items := []any{
+		map[string]any{"type": "ip", "ip": "2001:db8:5e::1"},
+		map[string]any{"type": "ip", "ip": "2001:db8:5e:0:0:0:0:1"},
+		map[string]any{"type": "ip", "ip": "2001:0db8:005e:0000:0000:0000:0000:0001"},
+		map[string]any{"type": "ip", "ip": "2001:DB8:5E::0001"},
+		map[string]any{"type": "service", "url": "http://[2001:db8:5e:0::1]:8080/"},
+		map[string]any{"type": "service", "url": "http://[2001:db8:5e:0:0:0:0:1%25eth0]/"},
+	}
+	out := callInsertAssets(t, ts, map[string]any{"assets": items})
+	if results, _ := out["results"].([]any); len(results) != 0 {
+		t.Fatalf("results=%v, want every spelling blocked", results)
+	}
+	errs, _ := out["errors"].([]any)
+	if len(errs) != len(items) {
+		t.Fatalf("errors=%v, want one per item", errs)
+	}
+	for _, e := range errs {
+		entry, _ := e.(map[string]any)
+		if msg, _ := entry["error"].(string); !strings.Contains(msg, "insertion forbidden") {
+			t.Fatalf("item %v not refused by the block rule: %q", entry["index"], msg)
+		}
 	}
 }

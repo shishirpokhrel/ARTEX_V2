@@ -9,7 +9,7 @@ import (
 // fix: the task-context header (description + goal) is rendered ONCE per task, no
 // matter how many same-task fires are merged.
 
-const longGoal = "Obtain the protected flag for challenge f2-05 and submit it via submit_flag; the ciphertext has converged and the flag can only be derived from embedded binary data..." // represents a multi-thousand-character inherited fact block
+const longGoal = "Obtain the protected flag of challenge f2-05 and submit it via submit_flag; the ciphertext of this challenge has highly converged, and the flag can only be derived from binary-embedded data..." // stands in for the thousands of characters of inherited facts
 
 func sameTaskFires(n int) []triggeredRun {
 	items := make([]triggeredRun, n)
@@ -27,7 +27,7 @@ func TestMergeAllRunsWritesTaskGoalOnce(t *testing.T) {
 	if got := strings.Count(out.message, longGoal); got != 1 {
 		t.Fatalf("same-task goal should appear exactly once in a merged-all run, got %d", got)
 	}
-	if strings.Count(out.message, "-- Trigger ") < 1 || !strings.Contains(out.message, "Trigger 39") {
+	if strings.Count(out.message, "── trigger ") < 1 || !strings.Contains(out.message, "trigger 39") {
 		t.Fatalf("all 39 event bodies should be present: %q", out.message)
 	}
 	// A merged run embeds its header inline, so finalTriggerMessage must not re-add it.
@@ -55,7 +55,7 @@ func TestMergeAllRunsGroupsInterleavedTasks(t *testing.T) {
 	if !strings.Contains(out.message, "across 2 tasks") {
 		t.Fatalf("header should report 2 tasks: %q", out.message)
 	}
-	if got := strings.Count(out.message, "-- Trigger "); got != 4 {
+	if got := strings.Count(out.message, "── trigger "); got != 4 {
 		t.Fatalf("all 4 event bodies should be present, got %d", got)
 	}
 }
@@ -90,9 +90,9 @@ func TestTaskContextHeaderEmptyForIntervalFire(t *testing.T) {
 }
 
 func TestTaskContextHeaderTruncatesLongGoal(t *testing.T) {
-	huge := strings.Repeat("很", 5000)
+	huge := strings.Repeat("x", 5000)
 	h := taskContextHeader(72, "d", huge)
-	if len([]rune(h)) > 800 { // 200 desc + 500 goal + truncation markers/formatting, well below 5000
+	if len([]rune(h)) > 800 { // 200 desc + 500 goal + truncation marker/decoration, far below 5000
 		t.Fatalf("header should be bounded even for a huge goal, got %d runes", len([]rune(h)))
 	}
 }

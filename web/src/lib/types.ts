@@ -3,10 +3,12 @@
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
+export type TaskMode = "goal" | "coverage";
+export type CoverageProfile = "web_api" | "auth_access" | "recon_surface" | "android_apk";
 
 export interface Task {
   id: string;
-  name?: string; // optional task name; empty/absent = unnamed, falls back to description in UI
+  name?: string; // optional task name; empty/absent = untitled, display falls back to the description
   category_id?: number;
   category_name?: string;
   pinned?: boolean;
@@ -23,7 +25,7 @@ export interface Task {
   queued?: boolean;
   active?: boolean;
   in_flight?: number;
-  findings?: { critical: number; high: number; medium: number; low: number }; // registered finding counts (grouped by severity)
+  findings?: { critical: number; high: number; medium: number; low: number }; // registered vulnerability counts (bucketed by severity)
   last_activity?: string;
   stalled?: boolean;
   goals_total?: number;
@@ -32,13 +34,28 @@ export interface Task {
   tokens?: TokenTotal; // whole-task token consumption
   llm_profile_id?: number; // LLM profile used; absent = default profile
   llm_profile_ids?: number[]; // ordered task-level failover chain
+  llm_rotate?: boolean;
   active_llm_profile_id?: number; // profile used by the next LLM call
   llm_failover_state?: "default" | "ready" | "chain_exhausted" | string;
   llm_failover_reason?: string;
   source_task_ids?: string[]; // directly related tasks inherited as read-only context
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
-  coverage_enabled?: boolean; // asset coverage toggle (set at creation, enabled by default); false = do not compute/display coverage
+  coverage_enabled?: boolean; // asset coverage feature switch (fixed at creation, on by default); false = do not compute/show coverage
+  task_mode?: TaskMode | string; // "goal" (default) or "coverage" (Active-SLAM frontier mode)
+  coverage_profile?: string; // built-in coverage profile name when in coverage mode
+  coverage_risk_classes?: string[]; // normalized risk classes tracked in coverage mode
+  planning?: TaskPlanning; // planner recovery state; task detail only, absent without a planner_progress row
+  target_gate?: boolean; // target approval gate (opt-in; defaults on for scoped tasks); off = no network-target approval and no target rule enforcement
+  turbo?: boolean; // Turbo mode (on by default): the platform accepts this task's approvals automatically; block rules and network controls still apply
+}
+
+// TaskPlanning is the planner_progress row of GET /tasks/{id}.
+export interface TaskPlanning {
+  state: "active" | "waiting" | "stalled" | "retrying" | "needs_attention" | string;
+  reason: string;
+  failures: number;
+  next_check_at: string | null; // RFC3339; null while waiting for new input or a Resume
 }
 
 export interface TaskCategory {
@@ -55,7 +72,7 @@ export interface TaskTemplate {
   description: string;
   goal: string;
   category_id?: number | null; // preset category; null/absent = none
-  intercept_rules?: AssetInterceptRuleInput[]; // preset task-level block/allow rules
+  intercept_rules?: AssetInterceptRuleInput[]; // preset task-level interception/allow rules
   created_at: string;
   updated_at: string;
 }
@@ -100,6 +117,7 @@ export interface TaskArchiveTokenStats {
 }
 
 export interface TaskArchive {
+  storage?: "local" | "s3";
   id: number;
   task_id: number;
   state: TaskArchiveState;
@@ -284,8 +302,8 @@ export interface TaskAssetScopeMutation {
 }
 
 // ---- Asset coverage graph (per task) ----
-// A node in the force-directed "Asset Coverage Graph". Unique key: asset="a:<id>", company="c:<id>",
-// root domain without an asset row="r:<domain>". in_scope=false indicates gray context nodes used only for linking.
+// One node of the force-directed "asset coverage graph". key is unique: asset="a:<id>",
+// company="c:<id>", root domain without an asset row="r:<domain>". in_scope=false nodes are grey context nodes used only for connecting.
 export interface CoverageGraphNode {
   key: string;
   kind: "company" | "root_domain" | "subdomain" | "ip" | "service" | "app" | "endpoint";
@@ -315,7 +333,7 @@ export interface CoverageGraphData {
   edges: CoverageGraphEdge[];
 }
 
-// Intents/facts/findings associated with an asset in this task's exploration graph (used by coverage graph node drawer).
+// Intents/facts/findings of an asset in this task's exploration graph (for the coverage graph node drawer).
 export interface CoverageAssetRef {
   id: number;
   kind: string;
@@ -328,6 +346,50 @@ export interface CoverageAssetRefs {
   intents: CoverageAssetRef[];
   facts: CoverageAssetRef[];
   findings: CoverageAssetRef[];
+}
+
+// ---- Active-SLAM coverage frontier (/tasks/{id}/coverage/frontier, /coverage/waive) ----
+export type FrontierCellState = "untested" | "running" | "verified_clean" | "vulnerable" | "waived" | "out_of_scope";
+
+export interface FrontierKey {
+  surface: string;
+  risk_area: string;
+  vector?: string;
+  actor?: string;
+}
+
+export interface FrontierCell extends FrontierKey {
+  requires_device?: boolean;
+  state: FrontierCellState | string;
+  asset_id?: number;
+  intent_id?: number;
+  evidence?: string;
+  waiver_reason?: string;
+  waived_by?: string;
+  updated_at: string;
+}
+
+export interface CoverageFrontierReport {
+  task_mode: TaskMode | string;
+  coverage_profile?: string;
+  coverage_risk_classes: string[];
+  counts_by_state: Record<string, number>;
+  open_count: number;
+  static_open_count?: number;
+  device_open_count?: number;
+  total_count: number;
+  capped?: boolean;
+  top_uncovered: FrontierCell[];
+}
+
+// ---- Scoped fact observation metadata (fact payload observation_scope) ----
+export interface FactObservationScope {
+  host?: string;
+  path?: string;
+  method?: string;
+  actor?: string;
+  status_code?: number;
+  untested_dimensions?: string[];
 }
 
 // ---- Workspace file manager (workDir) ----
@@ -350,30 +412,39 @@ export interface WorkspaceFile {
   content?: string;
 }
 
-// One entry of a task's test scope (coverage denominator + authorization boundary).
+// One row of a task's test scope (coverage denominator; coverage scope, not enforced).
 export interface TaskScopeRow {
   id: number;
   task_id: number;
   kind: "company" | "root_domain" | "subdomain" | "ip" | "cidr" | "icp" | "keyword";
   company_id?: number;
-  company_name?: string; // resolved by backend JOIN companies, present only when kind=company
+  company_name?: string; // resolved by a backend JOIN on companies; present only for kind=company
   domain?: string;
   net?: string;
   value?: string;
-  source: "auto" | "agent" | "manual";
+  source: "auto" | "agent" | "manual" | "turbo";
   reason?: string;
+  approved_by_operator: boolean;
+  expanded?: boolean; // omitted when false (json omitempty)
+}
+
+// One operator-approved egress entry of a task: an approved unexpanded task_scope
+// row or an entry frozen from an approved company grant (task_scope_egress).
+export interface TaskEgressGrant {
+  kind: "domain" | "cidr";
+  value: string;
 }
 
 export type CompanyScopeKind = "domain" | "ip" | "cidr" | "icp" | "keyword";
 
-// Structured asset scope rule submitted when adding a company.
+// Structured asset scope rules submitted when creating a company.
 export interface CompanyScopeRule {
   kind: CompanyScopeKind;
   value: string;
 }
 
-// Result of writing asset scope rules. errors are invalid lines in this submission; warnings are pre-existing data issues
-// unrelated to this submission that cause ownership attribution to behave unexpectedly (e.g., assets with hostnames stored in the ip field).
+// Result of writing asset scopes. errors are invalid rows from this submission; warnings
+// are pre-existing data problems unrelated to this submission that would make ownership results miss expectations (e.g. an asset whose ip field stores a hostname).
 export interface CompanyScopeMutation {
   added: number;
   skipped: number;
@@ -382,23 +453,23 @@ export interface CompanyScopeMutation {
   warnings?: string[];
 }
 
-// One company asset scope rule (single source of truth for ownership attribution).
+// One row of a company's asset scope rules (the single source of truth for ownership).
 export interface ScopeRow {
   id: number;
   company_id: number;
   kind: CompanyScopeKind;
   domain?: string; // present when kind=domain
   net?: string; // present when kind=ip|cidr
-  value?: string; // may be returned directly by backend when kind=icp|keyword
-  raw: string; // raw user input, used for display and form repopulation
+  value?: string; // may be returned directly by the backend when kind=icp|keyword
+  raw: string; // raw user input, for display and backfill
   reason?: string;
 }
 
-// Company: asset node with type=company + logo + asset count + asset scope rules.
+// Company: the type=company asset node + logo + asset counts + asset scope rules.
 export interface Company {
   id: number;
   name: string;
-  logo?: string; // remote icon URL; if empty, frontend uses the first letter of the name
+  logo?: string; // remote logo URL; when empty the frontend uses the first letter of the name
   asset_count: number;
   scope?: ScopeRow[];
 }
@@ -421,11 +492,11 @@ export interface TaskNode {
   ts: string;
   source_task_id?: string;
   inherited?: boolean;
-  delete_reason?: string; // deletion reason when an intent is soft-deleted (state='deleted')
+  delete_reason?: string; // deletion reason when the intent is soft-deleted (state='deleted')
 }
 
-// One page of the broadcast board: nodes paginated in creation order + edges involving this page + nodes on the other end of edges (refs, indexed by id),
-// so each broadcast item can show "where it came from and what it produced" without fetching the entire graph.
+// One broadcast board page: nodes paginated by creation order + the edges involved on this
+// page + the nodes at the other ends (refs, indexed by id), so each broadcast can say "where it came from, what it produced" without pulling the whole graph.
 export interface ExplorationNodePage {
   items: TaskNode[];
   total: number;
@@ -433,7 +504,7 @@ export interface ExplorationNodePage {
   size: number;
   edges: Edge[];
   refs: Record<string, TaskNode>;
-  // node id -> assets anchored to that node (shown when expanding a broadcast item, including nodes on this page and their neighbors).
+  // node id → assets anchored to that node (shown alongside broadcast expansion, incl. this page's nodes and their neighbors).
   assets: Record<string, FindingAsset[]>;
 }
 
@@ -446,7 +517,7 @@ export interface ExplorationNodeQuery {
   order?: "asc" | "desc";
 }
 
-// Goals used by the goal management card (backend has already split payload into text/vulnclass).
+// Goals for the goal management card (the backend already splits payload into text/vulnclass).
 export interface TaskGoal {
   id: string;
   text: string;
@@ -454,9 +525,14 @@ export interface TaskGoal {
   state: string; // GoalState
   origin?: string;
   ts: string;
+  // Operator waiver sign-off, present only on a waived (state === "abandoned") goal.
+  waived_by_operator?: boolean;
+  waiver_reason?: string;
+  waived_by?: string;
+  waived_at?: string;
 }
 
-// Operational constraints used by the constraint management card (allow / deny).
+// Operation constraints for the constraint management card (allow=permit / deny=forbid).
 export type ConstraintKind = "allow" | "deny";
 export interface TaskConstraint {
   id: string;
@@ -469,7 +545,7 @@ export interface TaskConstraint {
 // ---- Findings ----
 export type Severity = "critical" | "high" | "medium" | "low";
 
-// Finding remediation status: pending / in_progress / confirmed / resolved / fixed / false_positive / ignored / duplicate / risk_accepted.
+// Vulnerability handling status: Pending / In progress / Confirmed / Resolved / Fixed / False positive / Ignored / Duplicate / Risk accepted.
 export type FindingStatus =
   | "pending"
   | "in_progress"
@@ -481,7 +557,14 @@ export type FindingStatus =
   | "duplicate"
   | "risk_accepted";
 
-// FindingAsset is an asset bound to a finding (label is pre-rendered on the backend).
+// Verification status (S1): the automated proof-of-exploitation outcome, distinct from the
+// human triage status above. "blocked" is produced by no path yet but is displayed when present.
+export type VerificationStatus = "verified" | "unverified" | "blocked" | "not_assessed" | "false_positive";
+
+// Report stage after triage: a finding can be confirmed and submitted at the same time.
+export type FindingReportState = "none" | "submitted" | "accepted" | "rejected" | "duplicate";
+
+// FindingAsset is an asset bound to a vulnerability (label pre-rendered by the backend).
 export interface FindingAsset {
   id: string;
   type: string;
@@ -493,12 +576,18 @@ export interface Finding {
   evidence_version?: number;
   report_evidence_version?: number;
   report_stale?: boolean;
+  poe_level?: number; // proof-of-exploitation level (3 or 4 when verified); 0 = none declared
+  verification_status?: VerificationStatus; // automated verification outcome (S1)
+  verification_note?: string; // why the status was reached; empty when verified
+  counterevidence?: string; // what was tested and did not work; optional, omitted when empty
+  confidence_rationale?: string; // why the conclusion holds; optional, omitted when empty
   id: string;
-  finding_id?: string; // row id in the standalone findings table, handle for status updates (may be absent on legacy nodes inside a task)
+  finding_id?: string; // row id in the standalone findings table, the handle for status updates (may be missing for old in-task nodes)
   vulnclass: string;
-  name?: string; // vulnerability name; falls back to vulnclass when empty
+  name?: string; // vulnerability name; display falls back to vulnclass when empty
   severity: Severity;
   status: FindingStatus;
+  report_state?: FindingReportState; // workflow stage after triage; default none
   summary: string;
   evidence: string;
   report?: string; // detailed report (Markdown); returned only by the detail endpoint, empty in lists
@@ -512,7 +601,7 @@ export interface Finding {
   ts: string;
 }
 
-// FindingsPage is the server-side paginated response for the findings list.
+// FindingsPage is the server-side paginated response of the findings list.
 export interface FindingsPage {
   items: Finding[];
   total: number;
@@ -522,7 +611,7 @@ export interface FindingsPage {
 
 export interface FindingGroup {
   task_id: string | number | null;
-  task_name?: string; // optional task name; empty/absent = unnamed
+  task_name?: string; // optional task name; empty/absent = untitled
   task_description: string;
   task_status: string;
   count: number;
@@ -548,10 +637,12 @@ export interface FindingDeepenResponse {
   queued: boolean;
 }
 
-// FindingStats is the full-table aggregation for findings (stat cards + vulnerability type dropdown), computed server-side regardless of pagination.
+// FindingStats is the whole-table findings aggregate (stat cards + vulnerability type dropdown), computed server-side, unaffected by pagination.
 export interface FindingStats {
   total: number;
   pending: number;
+  submitted: number;
+  accepted: number;
   critical: number;
   high: number;
   medium: number;
@@ -560,34 +651,38 @@ export interface FindingStats {
   tasks: FindingTaskOption[];
 }
 
-// FindingTaskOption is one item in the "By Task" filter dropdown on the findings page: tasks with findings (empty description means the task was deleted,
-// and the frontend falls back to displaying its id) along with their finding counts.
+// FindingTaskOption is one entry of the findings page's "by task" filter dropdown: tasks
+// with vulnerabilities (an empty description means the task was deleted; the frontend falls back to showing the id) and their vulnerability counts.
 export interface FindingTaskOption {
   id: string | number;
-  name?: string; // optional task name; empty/absent = unnamed
+  name?: string; // optional task name; empty/absent = untitled
   description: string;
   count: number;
 }
 
-// FindingQuery holds pagination/filter/sort parameters for the findings list.
+// FindingQuery is the findings list pagination/filter/sort parameters.
 export interface FindingQuery {
   page: number;
   pageSize: number;
   severity?: "all" | Severity;
   status?: "all" | FindingStatus;
+  reportState?: "all" | FindingReportState;
+  verificationStatus?: "all" | VerificationStatus;
   vulnclass?: string;
-  task?: string; // task id; "all"/empty = do not filter by task
+  task?: string; // task id; "all"/empty = no task filter
   query?: string;
   sort?: "severity" | "time";
-  // asset tree node key; selecting a node selects its entire subtree. empty = do not filter by asset.
+  // asset tree node key; selecting a node selects its whole subtree. Empty = no asset filter.
   assetScope?: string;
+  // company id from the sidebar switcher; also narrows the asset tree. Empty = all companies.
+  company?: string;
 }
 
 // ---- Findings by asset (asset view) ----
 export type FindingAssetKind = "company" | "root_domain" | "subdomain" | "ip" | "service" | "app" | "endpoint" | "none";
 
-// FindingAssetNode is a node in the asset tree. Keys look like a:<id> (asset), c:<id> (company),
-// r:<domain> (root domain with no asset row in DB), __none__ (unassigned to any asset).
+// FindingAssetNode is one node of the asset tree. keys look like a:<id> (asset), c:<id>
+// (company), r:<domain> (root domain with no asset row), __none__ (no linked asset).
 export interface FindingAssetNode {
   key: string;
   parent?: string;
@@ -611,7 +706,7 @@ export interface FindingAssetTree {
   dropped_kinds?: string[];
 }
 
-// FINDING_UNASSIGNED_ASSET corresponds to backend db.FindingUnassignedAsset.
+// FINDING_UNASSIGNED_ASSET corresponds to the backend's db.FindingUnassignedAsset.
 export const FINDING_UNASSIGNED_ASSET = "__none__";
 
 // ---- Activity / sessions ----
@@ -625,18 +720,17 @@ export type ActivityKind =
   | "intent" // LLM-generated exploration objective leading a worker session (UI-synthesized)
   | "round" // planner round boundary marker (engine-emitted)
   | "usage" // live cumulative token usage (per model turn); not rendered
+  | "native_http_response_id" // archived native HTTP observation
   | "llm_switch" // automatic/manual task-level LLM switch
   | "llm_failover" // task-level provider switch / chain exhaustion audit event
   | "intercept_request"; // user-approval request from the intercept layer
 
-// ChatAttachment is a single uploaded file: path is relative to the session/task working directory (i.e., the agent's CWD).
+// ChatAttachment is an uploaded file: path is relative to the session/task working directory (the agent's CWD).
 export interface ChatAttachment {
   name: string;
   path: string;
   size: number;
-  abs?: string; // absolute path (returned during scope=staging upload; written into description before task creation)
-  content_type?: string; // detected MIME type (e.g. "image/png")
-  url?: string; // authenticated preview/download endpoint (/api/chat/upload?...)
+  abs?: string; // absolute path (returned for scope=staging uploads; write it into the description before creating the task)
 }
 
 export interface Activity {
@@ -698,19 +792,19 @@ export interface AgentTrigger {
   id: number;
   agent_key: string;
   enabled: boolean;
-  interval_sec: number; // interval schedule: every N seconds (0 = disabled)
-  on_finding: boolean; // trigger when any task discovers a finding
-  on_goal_met: boolean; // trigger when any task meets a goal
-  on_task_timeout: boolean; // trigger when any task times out
-  on_tool_call: boolean; // trigger when a selected tool is called (after execution completes)
-  on_task_create: boolean; // trigger when any task is created
-  interval_message: string; // separate user message for each trigger condition
+  interval_sec: number; // scheduled: every N seconds (0 = not scheduled)
+  on_finding: boolean; // fires when any task finds a finding
+  on_goal_met: boolean; // fires when any task meets a goal
+  on_task_timeout: boolean; // fires when any task times out
+  on_tool_call: boolean; // fires when a selected tool is called (execution finished)
+  on_task_create: boolean; // fires when any task is created
+  interval_message: string; // standalone user message for each trigger condition
   finding_message: string;
   goal_message: string;
   task_timeout_message: string;
   tool_call_message: string;
   task_create_message: string;
-  tool_names: string[]; // tool keys selected for on_tool_call (at least one)
+  tool_names: string[]; // selected tool keys for on_tool_call (at least one)
   last_fire?: string;
 }
 
@@ -745,6 +839,8 @@ export interface Conversation {
   llm_profile_id?: number;
   pinned?: boolean;
   pinned_at?: string | null;
+  target_gate?: boolean;
+  turbo?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -796,7 +892,7 @@ export interface BatchControlItem {
   error?: string;
 }
 
-// Per-task results for batch category update. Failure is only possible if the task has been deleted; category writes themselves are atomic.
+// Per-task results of batch category changes. The only failure is the task already being deleted; the category write itself is atomic.
 export interface BatchCategoryItem {
   id: string;
   ok: boolean;
@@ -820,6 +916,8 @@ export interface ProfileUsage {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  // EUR cost from the profile's stored prices; absent when the profile has no price set.
+  cost_eur?: number | null;
 }
 
 // One (profile, UTC day) token bucket for the dashboard's daily chart (new source).
@@ -885,6 +983,36 @@ export interface TrafficExchange {
   status: number;
   content_type: string;
   resp_len: number;
+  rewritten?: boolean;
+}
+
+export interface TrafficRewriteStats {
+  large_responses: number;
+  capacity_refusals: number;
+  tombstone_drops: number;
+  conversions: number;
+  sweeps: number;
+}
+
+export interface TrafficHARImportError {
+  index: number;
+  url?: string;
+  reason: string;
+}
+
+export interface TrafficHARImportResult {
+  imported: number;
+  skipped: number;
+  failed: number;
+  truncated?: boolean;
+  errors?: TrafficHARImportError[];
+}
+
+export interface TrafficHARExportMeta {
+  exported: number;
+  matched: number;
+  truncated: boolean;
+  truncatedReason?: string;
 }
 
 export interface TrafficResp {
@@ -895,12 +1023,76 @@ export interface TrafficResp {
   page?: number;
   size?: number;
   exchanges?: TrafficExchange[];
+  rewrite?: TrafficRewriteStats;
 }
 
 // Full raw request/response of one exchange (lazy-loaded on row select).
 export interface TrafficDetail {
+  // Which exchange these bodies belong to, and when it was captured (Unix
+  // seconds). The benchmark's R2 check uses them to prove a finding references a
+  // capture from the run window.
+  id?: string;
+  ts?: number;
   req: string;
   resp: string;
+  // WebSocket/SSE exchanges carry their messages separately (trafficStream);
+  // stream_kind is "" for an ordinary exchange.
+  stream_count?: number;
+  stream_kind?: "websocket" | "sse" | "";
+}
+
+// One recorded WebSocket message or SSE event. ts is in Unix seconds; seq
+// orders. payload is a preview of at most 4 KiB (base64 when encoding is
+// "base64"); blob names the full payload when it was stored separately.
+export interface TrafficStreamMessage {
+  seq: number;
+  ts: number;
+  direction: "c2s" | "s2c" | "meta" | (string & {});
+  kind: number;
+  type: "text" | "binary" | "event" | "meta" | (string & {});
+  event?: string;
+  event_id?: string;
+  retry?: number;
+  size: number;
+  payload: string;
+  encoding?: string;
+  blob?: string;
+  truncated?: boolean;
+}
+
+export type TrafficStreamDirection = "" | "c2s" | "s2c";
+
+export interface TrafficStreamPage {
+  items: TrafficStreamMessage[];
+  // Pagination includes recording-limit rows; the message count does not.
+  total: number;
+  message_total: number;
+}
+
+export interface TrafficReplayHeader {
+  name: string;
+  value: string;
+}
+
+// POST /api/traffic/replay. Host is not sent: the server takes it from url.
+// apply_rules defaults to false (bypasses capture rewrite rules).
+export interface TrafficReplayRequest {
+  method: string;
+  url: string;
+  headers: TrafficReplayHeader[];
+  body: string;
+  body_base64: boolean;
+  apply_rules?: boolean;
+}
+
+export interface TrafficReplayResult {
+  status: number;
+  headers: TrafficReplayHeader[];
+  raw: string;
+  duration_ms: number;
+  truncated: boolean;
+  // false when the host is in passthrough: the response was not recorded.
+  recorded: boolean;
 }
 
 // One distinct recorded host with its exchange count (target picker).
@@ -912,60 +1104,88 @@ export interface TrafficHost {
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
-  agent_traffic_binding: boolean; // Agent automatically binds traffic evidence, off by default; does not affect manual binding
-  llm_record: boolean; // LLM recording toggle (off by default); when off, no LLM calls are recorded
-  // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
+  // PUT response only, when traffic_capture was sent: whether the browser MCP row took the change
+  // ("skipped": there is no browser row). The flag is saved either way.
+  browser_sync?: "ok" | "failed" | "skipped";
+  agent_traffic_binding: boolean; // agents auto-bind traffic evidence, on by default; does not affect manual binding
+  llm_record: boolean; // LLM recording switch (off by default); when off no LLM calls are recorded
+  // Web search. brave_key_set / tavily_key_set / keenable_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
   web_search_enabled: boolean;
-  web_search_backend: string; // "ddgs" | "brave-free" | "tavily" | "deepseek"
+  web_search_backend: string; // "ddgs" | "brave-free" | "tavily" | "keenable" | "deepseek"
   brave_key_set: boolean;
   tavily_key_set: boolean;
+  keenable_key_set: boolean;
   // write-only: only sent on PUT to store/clear the key.
   brave_search_api_key?: string;
   tavily_search_api_key?: string;
-  // Standalone egress proxy (http/https/socks5) for accessing search endpoints; unrelated to the MITM proxy recording traffic. Empty = direct connection.
+  keenable_search_api_key?: string;
+  // Dedicated egress proxy (http/https/socks5) for reaching search endpoints; unrelated to the MITM proxy that records traffic. Empty = direct.
   web_search_proxy?: string;
-  // Global egress proxy (http/https/socks5, optionally with user:pass); all target traffic routes through it. Acts as MITM upstream when traffic capture is on;
-  // injected directly into agent bash/WebFetch when capture is off. Empty = direct connection.
+  // Global egress proxy (http/https/socks5, may carry user:pass) that all target traffic goes
+  // through. Acts as the MITM upstream when traffic capture is on; injected directly into the agent's bash/WebFetch when capture is off. Empty = direct.
   global_proxy?: string;
-  python_interpreter?: string; // Python interpreter path for custom script tools (empty = detect at runtime)
-  workers?: number; // concurrent worker agents (default 3); takes effect for subsequently started tasks
-  // Task concurrency limit: maximum number of simultaneously "running" tasks. Off = unlimited; when on, new tasks beyond the limit are queued and auto-started when a slot opens.
-  task_concurrency_enabled?: boolean; // default false
-  task_concurrency_limit?: number; // default 5 when enabled
-  // LLM pool (failover). Off by default; when on, agents without a pinned model automatically switch to the next profile
-  // when the current profile is unavailable (insufficient balance / invalid key / rate limit / service error).
-  llm_pool_enabled?: boolean; // default false
-  // Whether agents/tasks bound to a specific profile also fall back to the failover chain on failure. Default false = binding is exclusive.
+  python_interpreter?: string; // python interpreter path for custom script tools (empty = detect at runtime)
+  workers?: number; // concurrent worker agent count (default 3); applies to tasks started afterwards
+  // Traffic retention: delete recorded exchanges older than this many days.
+  // 0 (default) keeps traffic forever. Bound finding evidence is unaffected.
+  traffic_retention_days?: number;
+  // Task concurrency cap: max simultaneously "running" tasks. Off = unlimited; on, new tasks beyond the limit queue and start automatically when a slot frees up.
+  task_concurrency_enabled?: boolean; // false by default
+  task_concurrency_limit?: number; // defaults to 5 when enabled
+  // LLM pooling (failover). Off by default; when on, an agent with "no model specified"
+  // automatically switches to the next profile when the current one is unavailable (out of balance / dead key / rate limited / service error).
+  llm_pool_enabled?: boolean; // false by default
+  // Whether agents/tasks bound to a specific profile also fall back to the pool chain on failure. Default false = binding is exclusive.
   llm_pool_bind_fallback?: boolean;
-  // Operational constraint injection scope (both on by default): appends task allow/deny constraints into the corresponding agent's system prompt.
+  // Operation constraint injection scope (both on by default): splice the task's allow/deny constraints into the matching agent's system prompt.
   constraints_inject_planner?: boolean;
   constraints_inject_worker?: boolean;
-  // Experimental: noa model-driven context compaction (off by default). When enabled, all four platform agent types (planner/
-  // worker/main agent/chat) have context compaction handled by noa instead of built-in compaction; read once per run and
-  // takes effect for subsequent runs.
+  // Experimental: noa model-driven context compression (off by default). When on, the
+  // platform's four agent kinds (planner/worker/main agent/chat) have context compression
+  // taken over by noa, replacing built-in compaction; read once per run, applying to runs started afterwards.
   noa_compaction?: boolean;
-  // ---- Vulnerability IM Notifications (channels are standalone resources, see /api/notify/*; only three global settings here) ----
-  notify_enabled?: boolean; // global notification switch, on by default; used as a quick kill-switch during maintenance
-  notify_public_base_url?: string; // external base URL for finding detail backlinks; empty = omit backlinks from messages
-  notify_digest_interval_min?: number; // digest mode interval (minutes), default 30
+  // ---- Vulnerability IM push (channels are a standalone resource, see /api/notify/*; only three global settings live here) ----
+  notify_enabled?: boolean; // master push switch, on by default; one-click kill switch for maintenance windows
+  notify_public_base_url?: string; // external base URL for vulnerability detail links; empty = messages carry no link
+  notify_digest_interval_min?: number; // digest mode period (minutes), default 30
+  // Render limits of IM messages; 0 = no truncation. The backend answers 400 outside the bounds.
+  notify_summary_max_runes?: number; // summary characters per finding, 0-4000, default 120
+  notify_assets_max_shown?: number; // asset names listed per finding, 0-50, default 3
+  // Target noise profile; the stored setting wins over ARTEX_NOISE_PROFILE. Applies to the next request.
+  noise_profile?: NoiseProfileName;
 }
 
-// ---- Vulnerability IM Notifications ----
+export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
 
-// NotificationFilter defines channel filter conditions; all fields are optional, and absent means no filtering.
-// The backend performs no validation on any field: malformed config is treated as "match" (better to over-notify than miss).
+// GET /api/settings/noise: the current profile and its per-host counters (current minute, no reset).
+export interface NoiseStatus {
+  profile: NoiseProfileName;
+  hosts: {
+    host: string;
+    rpm: number;
+    peak_rpm: number;
+    peak_inflight: number;
+    inflight: number;
+    duplicates_avoided: number;
+  }[];
+}
+
+// ---- Vulnerability IM push ----
+
+// NotificationFilter is a channel's filter conditions; all fields are optional, absent means no filtering.
+// The backend validates none of them: a malformed config counts as "matched" (better to over-push than to miss).
 export interface NotificationFilter {
   min_severity?: string; // "" | low | medium | high | critical
-  task_ids?: number[]; // empty = unrestricted; non-empty requires intersection with the finding's task
-  asset_ids?: number[]; // empty = unrestricted; non-empty requires intersection with the finding's anchored assets
-  vulnclass_include?: string[]; // empty = accept all; non-empty requires vulnerability type to match any keyword (case-insensitive substring)
-  vulnclass_exclude?: string[]; // matching any keyword excludes it (exclusion takes precedence over inclusion)
-  on_status_change?: boolean; // whether to also receive finding status change events
+  task_ids?: number[]; // empty = no limit; non-empty requires overlap with the vulnerability's task
+  asset_ids?: number[]; // empty = no limit; non-empty requires overlap with the vulnerability's anchored assets
+  vulnclass_include?: string[]; // empty = accept all; non-empty requires the vulnerability type to match any keyword (case-insensitive substring)
+  vulnclass_exclude?: string[]; // matching any keyword excludes (exclusion wins over inclusion)
+  on_status_change?: boolean; // whether to also receive vulnerability status change events
 }
 
-// NotificationChannel is a channel instance. config fields vary by kind,
-// and credential fields are replaced with a "__masked__"-prefixed masked value on read -- sending it back unchanged means "do not modify".
+// NotificationChannel is one channel instance. config fields vary by kind, and
+// credential fields are replaced on read with mask values starting with "__masked__" — passing them back as-is means "do not change".
 export interface NotificationChannel {
   id: number;
   name: string;
@@ -977,12 +1197,12 @@ export interface NotificationChannel {
   rate_per_min: number;
   created_at: string;
   updated_at: string;
-  // secret_keys are provided by the backend per channel kind so the frontend can render password inputs and "leave blank to keep unchanged" hints
-  // without hardcoding any channel knowledge.
+  // secret_keys come from the backend per channel kind; the frontend renders password fields
+  // and "leave empty to keep" hints from them, hardcoding no channel knowledge.
   secret_keys: string[];
 }
 
-// NotificationKind is the channel type metadata returned by /api/notify/meta.
+// NotificationKind is the channel kind metadata returned by /api/notify/meta.
 export interface NotificationKind {
   kind: string;
   default_rate_per_min: number;
@@ -1005,7 +1225,7 @@ export interface NotificationMeta {
   };
 }
 
-// NotificationDelivery is a delivery record used for delivery history and retry of failed deliveries.
+// NotificationDelivery is one delivery record, for delivery history and retrying failures.
 export interface NotificationDelivery {
   id: number;
   finding_id: string;
@@ -1025,10 +1245,29 @@ export interface NotificationDelivery {
 }
 
 // ---- LLM config ----
+export interface LLMCachePolicy {
+  platform: string;
+  session_header: string;
+  header_source: string;
+  prompt_cache_key: boolean;
+  cache_key_source: string;
+  recover_session: boolean;
+}
+
+export type LLMPolicyInput = Pick<
+  LLMProfile,
+  "session_header_key" | "session_header_mode" | "session_recovery_mode" | "prompt_cache_key_mode"
+> & { provider: string; base_url: string };
+
+export interface LLMModelLimits {
+  context_window?: number;
+  max_output_tokens?: number;
+}
+
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses";
+  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway";
   base_url?: string;
   proxy?: string;
   model: string;
@@ -1036,67 +1275,82 @@ export interface LLMProfile {
   rate_per_second: number;
   rate_per_minute: number;
   context_window_k?: number;
-  // Thinking switch (thinking.type): "" = do not send (default) | "disabled" = off | "enabled" = on
+  // Thinking switch (thinking.type): ""=not sent (default) | "disabled"=off | "enabled"=on
   thinking_type?: string;
-  // Reasoning effort: "" = do not send (default) | "low"/"medium"/"high"/"xhigh"/"max"
+  // Thinking effort: ""=not sent (default) | "low"/"medium"/"high"/"xhigh"/"max"
   reasoning_effort?: string;
   is_default: boolean;
-  // Pool order: higher value is selected first. The active profile is always at the head of the chain regardless of this value.
+  // Pool order: the larger, the earlier chosen. The active profile is always chain head, regardless of this value.
   priority?: number;
-  // true = do not use as a failover target (can still be explicitly bound by an agent/task).
+  // true = not a failover target (still usable via explicit agent/task binding).
   pool_exclude?: boolean;
-  // true (default) = streaming (SSE) | false = true non-streaming (stream: false, single response).
+  // true (default) = streaming (SSE) | false = genuinely non-streaming (stream:false, one-shot response).
   streaming?: boolean;
-  // Output token cap per response. 0 = omit this field and defer to server defaults.
-  // Note the distinction from context_window_k: the latter is total model capacity, used only locally for compaction thresholds.
+  // Cost ledger: EUR per 1M tokens (0/absent = unset).
+  price_input_per_m?: number;
+  price_output_per_m?: number;
+  price_cache_read_per_m?: number;
+  price_cache_write_per_m?: number;
+  // Output cap per reply (tokens). 0 = do not send the field; the server default decides.
+  // Note the distinction from context_window_k: that is the model's total capacity, used locally only for the compression threshold.
   max_tokens?: number;
-  // Request field name for the output cap, meaningful only when format="openai":
-  // "" = max_tokens (default) | "max_completion_tokens" (required by OpenAI reasoning models)
+  // Which request field name carries the cap; only meaningful for format="openai":
+  // ""=max_tokens (default) | "max_completion_tokens" (OpenAI reasoning models only accept it)
   max_tokens_field?: string;
-  // Custom session header name: when non-empty, each request includes this HTTP header with value = current session/intent session id.
-  // "" = do not send. Used for gateways that perform prompt caching / sticky routing by session-id header.
+  // LLM response header and idle read timeout in seconds: 0 = inherit server limits, -1 = no timeout, >0 = seconds.
+  request_timeout_seconds?: number;
+  // JSON object merged into top-level OpenAI Responses requests.
+  extra_body?: string;
+  // Custom routing header name; session_header_mode controls whether it is used.
   session_header_key?: string;
-  // Retry overrides for this profile (connect / empty response / same-provider safe window). Empty / all 0 = follow global policy.
+  // Custom User-Agent: when non-empty, every outbound LLM request overrides its User-Agent header with this value. "" = do not override (keep the default UA).
+  user_agent?: string;
+  custom_headers_set?: boolean;
+  session_header_mode?: "auto" | "custom" | "off";
+  session_recovery_mode?: "auto" | "off";
+  prompt_cache_key_mode?: "auto" | "session" | "off";
+
+  // This profile's retry overrides (connect / empty response / same-provider safety window). Empty / all zeros = follow the global policy.
   retry?: LLMRetryOverride;
 }
 
-// ---- LLM Retry Policy ----
-// Two knobs for one retry layer. Both treat 0 as "unconfigured":
-//   attempts    0 = use default count | -1 = disable this retry layer | >0 = retry count
-//   interval_ms 0 = use default exponential backoff | >0 = use this fixed interval in ms
+// ---- LLM retry policy ----
+// Two knobs per retry layer. Both use "0 = not configured":
+//   attempts    0 = default count | -1 = disable this layer's retries | >0 = retry count
+//   interval_ms 0 = default exponential backoff | >0 = use this fixed millisecond interval
 export interface LLMRetryRule {
   attempts: number;
   interval_ms: number;
 }
 
-// The three layers a single LLM profile can override (all retries tied to the endpoint).
+// The three layers a single LLM profile can override (all "endpoint-bound" retries).
 export interface LLMRetryOverride {
-  connect: LLMRetryRule; // connect retry: connection reset / timeout / 429 / 5xx before stream starts
-  empty: LLMRetryRule; // empty response retry: completed with no content (openai format only)
-  stream: LLMRetryRule; // same-provider safe-window retry: stream drop replay before any output is delivered
+  connect: LLMRetryRule; // connect retries: connection reset/timeout/429/5xx, before the stream starts
+  empty: LLMRetryRule; // empty-response retries: completed but with no content (openai format only)
+  stream: LLMRetryRule; // same-provider safety-window retries: replay of a dropped stream before output is delivered
 }
 
 // Global policy = defaults for the three layers above + two global-only layers:
-//   breaker: pool circuit breaker (attempts = consecutive transient failures to trip, interval_ms = fixed cooldown duration)
-//   intent:  intent rerun (rerun entire intent when worker ends with model_error)
+//   breaker pool breaker (attempts = consecutive transient failures before tripping, interval_ms = fixed cooldown)
+//   intent  intent rerun (the whole intent reruns after a worker ends with model_error)
 export interface LLMRetryPolicy extends LLMRetryOverride {
   breaker: LLMRetryRule;
   intent: LLMRetryRule;
 }
 
-// ---- LLM Pool (Failover) ----
-// Position and health state of a profile in the failover chain. state:
+// ---- LLM pooling (failover) ----
+// A profile's position and health in the pool chain. state:
 //   ok       healthy
-//   degraded consecutive failures present, below circuit-breaker threshold
-//   tripped  circuit broken, skipped during cooldown (cooldown_secs = remaining seconds)
+//   degraded consecutive failures but below the breaker threshold
+//   tripped  breaker open, skipped during the cooldown (cooldown_secs = seconds left)
 export interface LLMPoolMember {
   profile_id: string;
   name: string;
   model: string;
   format: string;
   priority: number;
-  active: boolean; // whether this is the currently active profile (always at head of chain)
-  excluded: boolean; // pool_exclude: excluded from failover pool
+  active: boolean; // whether this is the currently active profile (always chain head)
+  excluded: boolean; // pool_exclude: not part of the pool
   state: "ok" | "degraded" | "tripped";
   fails: number;
   trips: number;
@@ -1114,7 +1368,7 @@ export interface LLMPoolStatus {
 // ---- Agents ----
 export interface Agent {
   id: string;
-  key: string; // built-in: goals/planner/mainagent/worker; custom: user-defined key
+  key: string; // built-ins are goals/planner/mainagent/worker; custom agents use user-defined keys
   name: string;
   description?: string;
   role: string;
@@ -1122,14 +1376,14 @@ export interface Agent {
   enabled: boolean;
   llm_profile_id?: number | null; // bound LLM profile; null/absent = follow task/session/global
   max_turns?: number; // 0 = unlimited
-  run_seconds?: number; // worker single-run wall-clock limit (seconds); 0 = unlimited
-  web_search?: boolean; // whether web search is enabled (gated by system global toggle)
-  interactive_shell?: boolean; // whether interactive shell is enabled (persistent PTY session tool family)
-  // P3 post-trigger handling policy (meaningful only for custom agents)
-  trigger_run_mode?: "serial" | "parallel"; // serial queue / concurrent session per trigger
-  trigger_merge_mode?: "by_task" | "all" | "none"; // serial only: merge by task / merge all / do not merge
+  run_seconds?: number; // worker per-run wall-clock cap (seconds); 0 = unlimited
+  web_search?: boolean; // whether web search is enabled (gated by the global system switch)
+  interactive_shell?: boolean; // whether the interactive shell is enabled (persistent PTY session tool family)
+  // P3 post-trigger handling policy (only meaningful for custom agents)
+  trigger_run_mode?: "serial" | "parallel"; // queue serially / each trigger gets its own concurrent session
+  trigger_merge_mode?: "by_task" | "all" | "none"; // serial only: merge per task / merge all / no merge
   trigger_max_parallel?: number; // parallel only: per-agent concurrency cap; 0 = unlimited
-  // Binding counts (returned only by list endpoint): visible MCP / visible Skills / bound tools
+  // Binding counts (returned only by the list endpoint): visible MCP / visible Skill / bound tools
   mcp_count?: number;
   skill_count?: number;
   tool_count?: number;
@@ -1155,13 +1409,13 @@ export interface AgentDetail {
   variables: PromptVar[];
   versions: PromptVersion[];
   visibility: { mcp: number[]; skill: string[] };
-  // Available LLM profile candidates for binding (for the "Default Model" dropdown); current binding is in agent.llm_profile_id
+  // Bindable LLM profile candidates (for the "default model" dropdown); the current binding is agent.llm_profile_id
   llm_profiles?: { id: number; name: string; model: string; is_default: boolean }[];
-  wrapup_prompt?: string; // saved wrap-up prompt (empty = use built-in default)
+  wrapup_prompt?: string; // saved wrap-up prompt (empty = built-in default)
   wrapup_default?: string; // built-in default wrap-up prompt (placeholder / restore default)
-  wrapup_max_turns?: number; // saved wrap-up max turns (0 = use built-in default)
-  wrapup_max_turns_default?: number; // built-in default wrap-up max turns (for "0 = default N" hint)
-  // Task-level timeout wrap-up prompt (worker/planner only; section is shown only when task_timeout_wrapup_supported=true)
+  wrapup_max_turns?: number; // saved wrap-up turn count (0 = built-in default)
+  wrapup_max_turns_default?: number; // built-in default wrap-up turn count (for the "0 = default N" hint)
+  // Task-level timeout wrap-up prompt (worker/planner only; this section shows only when task_timeout_wrapup_supported=true)
   task_timeout_wrapup_supported?: boolean;
   task_timeout_wrapup_prompt?: string;
   task_timeout_wrapup_default?: string;
@@ -1180,6 +1434,10 @@ export interface MCPServer {
   url?: string;
   enabled: boolean;
   insecure?: boolean; // http: skip TLS cert verification (self-signed servers)
+  timeout_seconds?: number; // http/sse: per-request timeout in seconds (default 120)
+  last_connect_at?: string | null; // last connect attempt (ISO time)
+  last_connect_ok?: boolean | null; // outcome of the last connect attempt
+  last_connect_err?: string | null; // failure reason when last_connect_ok is false
   tools?: string[]; // mcp_tools_cache (names only, for the count)
 }
 
@@ -1198,14 +1456,14 @@ export interface SkillItem {
   compatibility?: string; // optional: environment requirements
   mcps?: string[]; // MCP server names this skill unlocks on load
   files: string[]; // files in the skill directory
-  // Invocation stats (skill_usage ledger). For a skill that has never been called: calls=0, last_used omitted.
+  // Call stats (the skill_usage ledger). A skill never called: calls=0, last_used absent.
   calls: number;
   tasks: number; // number of tasks that loaded it (chat sessions excluded)
   usage_agents: string[]; // agent keys that loaded it
   last_used?: string;
 }
 
-// SkillCall is a single Skill() invocation (recent call list for a single skill).
+// SkillCall is one Skill() invocation (recent-call list for a single skill).
 export interface SkillCall {
   ts: string;
   agent_key: string;
@@ -1214,7 +1472,7 @@ export interface SkillCall {
   args_len: number;
 }
 
-// MissingSkill is a skill that was invoked by name but does not exist -- a "wanted but missing" gap.
+// MissingSkill is a skill that was named but does not exist — the "wanted but missing" gap.
 export interface MissingSkill {
   skill: string;
   calls: number;
@@ -1234,10 +1492,10 @@ export interface Tool {
   schema: Record<string, any>; // full JSON-Schema (object with properties)
   agents: string[]; // bound agent keys
   enabled: boolean;
-  kind?: "builtin" | "shell" | "command" | "script" | "http"; // custom tool type
+  kind?: "builtin" | "shell" | "command" | "script" | "http"; // custom tool kind
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  exec?: Record<string, any>; // custom tool execution spec (when kind != builtin)
-  deferred?: boolean; // deferred schema (SearchExtraTools/ExecuteExtraTool)
+  exec?: Record<string, any>; // custom tool execution spec (kind!=builtin)
+  deferred?: boolean; // schema deferred (SearchExtraTools/ExecuteExtraTool)
   calls?: number; // persistent runtime invocation count (older APIs may omit it)
 }
 
@@ -1254,7 +1512,8 @@ export interface Stats {
 // ---- Intercept Rules ----
 export type InterceptAction = "allow" | "deny" | "ask";
 export type InterceptMatchTarget = "tool_name" | "tool_input";
-export type InterceptMatchType = "string" | "regex";
+// argv: pattern is a JSON array of tokens, the prefix of a Bash command (program and subcommands; flags are not constrained).
+export type InterceptMatchType = "string" | "regex" | "argv";
 
 export interface InterceptRule {
   id: number;
@@ -1273,20 +1532,21 @@ export interface InterceptRule {
   updated_at: string;
 }
 
-// ---- Asset Intercept Rules (Asset Intercept: global blocklist) ----
+// ---- Asset Intercept Rules (asset interception: global blocklist) ----
 export type AssetInterceptKind =
   | "exact_domain"
   | "exact_ip"
   | "exact_url"
+  | "domain_suffix"
   | "fuzzy_domain"
   | "fuzzy_ip"
   | "fuzzy_url"
   | "cidr";
 
-// action is used only for task-level rules: block = intercept (prohibit testing), allow = allowlist.
+// action is only for task-level rules: block = intercept (forbid testing), allow = permit (allowlist).
 export type AssetInterceptAction = "block" | "allow";
 
-// Input item for task-level asset block/allow rules (used in task creation and task detail editing).
+// Input row for task-level asset interception/allow rules (used when creating a task and editing task details).
 export interface AssetInterceptRuleInput {
   action: AssetInterceptAction;
   kind: AssetInterceptKind;
@@ -1295,10 +1555,28 @@ export interface AssetInterceptRuleInput {
   enabled: boolean;
 }
 
+// Task credentials (#3): per-task test accounts. An empty password on a user-declared
+// entry means "agent generates": the agent registers that account and records it back.
+export type TaskCredentialInput = {
+  domain: string;
+  username: string;
+  password: string;
+  note?: string;
+};
+
+export type TaskCredential = TaskCredentialInput & {
+  id: number;
+  task_id: number;
+  source: "user" | "agent";
+  note: string;
+  created_at: string;
+  updated_at: string;
+};
+
 export interface AssetInterceptRule {
   id: number;
   enabled: boolean;
-  action?: AssetInterceptAction; // omitted for global rules (always block); task-level rules distinguish block/allow
+  action?: AssetInterceptAction; // global rules omit this field (always intercept); task-level rules distinguish block/allow
   kind: AssetInterceptKind;
   pattern: string;
   note: string;
@@ -1309,6 +1587,9 @@ export interface AssetInterceptRule {
 
 export interface InterceptPending {
   decision_source?: "rule" | "model" | "unknown" | "";
+  // Actor that settled the request, exactly as stored: "" while pending and on
+  // rows decided before the column existed (shown as "Legacy").
+  decided_by?: "human" | "rule" | "model" | "system" | "turbo" | "";
   id: number;
   rule_id?: number;
   conversation_id?: number;
@@ -1318,23 +1599,38 @@ export interface InterceptPending {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tool_input: Record<string, any>;
   status: "pending" | "allowed" | "denied" | "timeout";
-  reason: string; // rule message or model verdict reason (model verdicts have a [Model] prefix)
+  reason: string; // the rule's message or the model's verdict reason (model verdicts carry a [model] prefix)
   decided_at?: string;
   created_at: string;
+  // Deterministic risk score, computed by the server when a pending row is read.
+  risk?: InterceptRisk;
 }
 
-// JudgeConfig: global configuration for model fallback approval (evaluated by the model only when no intercept rule matches).
+export interface InterceptRisk {
+  score: number; // 0..100
+  level: "low" | "medium" | "high";
+  reasons: string[];
+}
+
+export interface InterceptBatchDecideResult {
+  decided: number;
+  failed: number;
+  results: { id: number; ok: boolean; error?: string }[];
+}
+
+// JudgeConfig: global config for model fallback approval (the model decides only when no interception rule matches).
 export interface JudgeConfig {
   enabled: boolean;
-  profile_id: number; // 0 = follow active/default profile
-  prompt: string; // decision prompt; when unset, GET backfills the full built-in template
+  mode?: "closed" | "freeform"; // closed (default): fixed questions, code decides; freeform: the prompt decides
+  profile_id: number; // 0 = follow the active/default profile
+  prompt: string; // verdict prompt; on GET the backend backfills the full built-in template when unset
   timeout_seconds: number; // model call timeout
-  fail_action: "allow" | "ask" | "deny"; // fallback action on model error/timeout/unparseable response
-  ask_timeout_seconds: number; // approval wait timeout after model decides ask (escalates to human)
-  ask_timeout_action: "allow" | "deny"; // default action after approval timeout
+  fail_action: "allow" | "ask" | "deny"; // fallback when the model errors/times out/is unparseable
+  ask_timeout_seconds: number; // approval wait timeout after the model says ask and it goes to a human
+  ask_timeout_action: "allow" | "deny"; // default action after the approval timeout
 }
 
-// JudgeUsage: cumulative token usage of model fallback approval (judge channel) + daily series for the last N days.
+// JudgeUsage: cumulative token usage of model fallback approval (the judge channel) + daily series for the last N days.
 export interface JudgeDayUsage {
   date: string; // YYYY-MM-DD (UTC)
   calls: number;
@@ -1353,6 +1649,7 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "unknown";
+  decided_by?: "human" | "rule" | "model" | "system" | "turbo";
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1362,7 +1659,7 @@ export interface InterceptApprovalRow extends InterceptPending {
   rule_name: string; // "" if rule was deleted
 }
 
-// -- Asset Sync (ScopeSentry data source) --------------------------------------
+// ── Asset sync (ScopeSentry data source) ──────────────────────────────────────────────
 export interface SSProject {
   id: string; // MongoDB ObjectID — used as filter.project
   name: string;
@@ -1403,7 +1700,7 @@ export interface CommandRecord {
   created_at: string;
 }
 
-// Invocation statistics for a single tool (/commands/stats); errors is the count of failed calls among them.
+// Call stats for one tool (/commands/stats); errors is the failed subset.
 export interface ToolStat {
   tool: string;
   total: number;
@@ -1431,9 +1728,9 @@ export interface LLMRecordItem {
 export interface LLMRecordDetail extends LLMRecordItem {
   request_body: string;
   response_body: string;
-  // Raw HTTP payloads actually exchanged with the provider: request is the full body sent by buildBody() (including tool
-  // schemas), response is the raw SSE frames. request_body/response_body above are normalized views that
-  // strip tool schemas and tool_use blocks. Empty for legacy records.
+  // Raw HTTP actually exchanged with the provider: the request is the full body sent by
+  // buildBody() (incl. tool schemas), the response is raw SSE frames. The
+  // request_body/response_body above are the normalized view, dropping tool schemas and tool_use blocks. Empty for old records.
   raw_request?: string;
   raw_response?: string;
 }
@@ -1503,6 +1800,7 @@ export interface InterceptAudit {
   rule_name?: string;
   config_digest?: string;
   profile_id?: number;
+  judge_answers?: { id: string; answer: "yes" | "no" | "unknown"; evidence: string }[];
   execution_status: "not_started" | "not_executed" | "awaiting_result" | "succeeded" | "failed" | "unknown";
   output?: string;
   output_truncated?: boolean;
@@ -1510,6 +1808,7 @@ export interface InterceptAudit {
 }
 export interface InterceptDetail extends InterceptApprovalRow {
   audit: InterceptAudit | null;
+  always_allow_prefix?: string; // pending Bash request: the argv prefix "always allow" would allow
 }
 
 export type TrafficEvidenceRole = "baseline" | "proof" | "verification" | "supporting";
@@ -1532,6 +1831,8 @@ export interface TrafficEvidenceSnapshot {
   resp_hash: string;
   req_len: number;
   resp_len: number;
+  rewritten?: boolean;
+  rewrite_rule_ids?: number[];
 }
 export interface FindingTrafficBinding {
   id: string;
@@ -1563,47 +1864,6 @@ export interface FindingTrafficDetail {
   response: EvidenceBodyPreview;
 }
 
-/** GET /api/update/check -- Comparison between the current version and the latest GitHub release. */
-export interface UpdateCheck {
-  /** Currently running version; dev builds are "dev" or git describe suffixed form. */
-  current: string;
-  /** Runtime mode. Under docker, replacement only affects the container writable layer and reverts to the image version on container recreation. */
-  mode: "docker" | "binary";
-  os: string;
-  arch: string;
-  repo: string;
-  /** Whether a previous version backup (artex.old) exists for rollback. */
-  has_backup: boolean;
-  /** Outcome of self-update bootstrap on this startup (swap failed / rolled back, etc.); empty if nothing occurred. */
-  boot_notice?: string;
-  rolled_back?: boolean;
-  /** Reason when querying GitHub fails; in that case none of the fields below will be present. */
-  error?: string;
-  latest?: string;
-  notes?: string;
-  html_url?: string;
-  published_at?: string;
-  /** Release package filename for the current platform, and whether that Release actually includes it. */
-  asset?: string;
-  asset_available?: boolean;
-  size?: number;
-  has_update?: boolean;
-  /** Whether the two version numbers are comparable; false for dev builds, in which case one-click update is disabled. */
-  comparable?: boolean;
-  /** Explanation when comparable is false. */
-  reason?: string;
-}
-
-/** One update progress event pushed by /api/update/stream. */
-export interface UpdateProgress {
-  phase: "idle" | "downloading" | "verifying" | "extracting" | "staged" | "failed";
-  /** Meaningful only during the downloading phase (0-100); -1 in all other phases. */
-  percent: number;
-  message: string;
-  version?: string;
-  error?: string;
-}
-
 // Original execution selected from an approval, never submitted to the reviewer.
 export interface InterceptExecution {
   conversation_id: number | null;
@@ -1611,4 +1871,207 @@ export interface InterceptExecution {
   session: string;
   seq: number;
   items: Activity[];
+}
+
+// ---- capture-proxy constrained Go tampering hooks (P4.2) ----
+export type TamperHookPhase = "request" | "response";
+
+export interface TamperHookHeaderMatcher {
+  name: string;
+  value_regex?: string;
+}
+
+export interface TamperHookMatchers {
+  methods?: string[];
+  host?: string;
+  url_regex?: string;
+  headers?: TamperHookHeaderMatcher[];
+  body_regex?: string;
+  status?: string[];
+  resp_headers?: TamperHookHeaderMatcher[];
+  resp_body_regex?: string;
+}
+
+export interface TamperHookLastError {
+  class: string;
+  at: string;
+  count: number;
+}
+
+export interface TamperHook {
+  id: number;
+  name: string;
+  enabled: boolean;
+  phase: TamperHookPhase;
+  priority: number;
+  matchers: TamperHookMatchers;
+  source: string;
+  source_sha256: string;
+  version: number;
+  note: string;
+  created_at: string;
+  updated_at: string;
+  load_error?: string;
+  last_error?: TamperHookLastError | null;
+}
+
+export interface TamperHooksListResp {
+  hooks: TamperHook[];
+  enabled_by_env: boolean;
+}
+
+export interface TamperHookVersion {
+  id: number;
+  hook_id: number;
+  version: number;
+  name: string;
+  phase: TamperHookPhase;
+  priority: number;
+  matchers: TamperHookMatchers;
+  source: string;
+  source_sha256: string;
+  note: string;
+  created_at: string;
+}
+
+export interface TamperHookInput {
+  name: string;
+  enabled?: boolean;
+  phase: TamperHookPhase;
+  priority: number;
+  matchers: TamperHookMatchers;
+  source: string;
+  note?: string;
+}
+
+export interface TamperDryRunIO {
+  request: {
+    method: string;
+    url: string;
+    headers: Record<string, string[]>;
+    body: string;
+  };
+  response: {
+    status: number;
+    headers: Record<string, string[]>;
+    body: string;
+  };
+}
+
+export interface TamperDryRunRequest extends TamperDryRunIO {
+  hook_id?: number;
+  name?: string;
+  phase?: TamperHookPhase;
+  matchers?: TamperHookMatchers;
+  source?: string;
+}
+
+export interface TamperTraceLine {
+  Phase: string;
+  SourceKind: string;
+  RuleID: number;
+  HookID: number;
+  HookVersion: number;
+  RuleSnapshot: string;
+  Action: string;
+  Field: string;
+  Outcome: string;
+  Reason: string;
+  BeforeHash: string;
+  AfterHash: string;
+  After: string | null;
+}
+
+export interface TamperDryRunResult extends TamperDryRunIO {
+  changed: boolean;
+  lines: TamperTraceLine[] | null;
+}
+
+// ---- Inbound chat bridge (drive ARTEX from a chat app) ----
+export interface ChatBridgeIdentity {
+  id: string;
+  username: string;
+  name: string;
+}
+
+export interface ChatBridgeStatus {
+  // off: disabled or not configured; connecting: checking the token; online: polling; error: see last_error.
+  state: "off" | "connecting" | "online" | "error";
+  bot?: ChatBridgeIdentity;
+  last_error?: string;
+  last_error_at?: string;
+  last_poll_at?: string;
+  last_update_at?: string;
+}
+
+export interface ChatBridge {
+  kind: string;
+  configured: boolean;
+  enabled: boolean;
+  // Masked: credential fields come back as "__masked__…"; sending them back unchanged keeps the stored value.
+  config: Record<string, unknown>;
+  allowed_chats: string[];
+  allowed_users: string[];
+  share_text: boolean;
+  secret_keys: string[];
+  status: ChatBridgeStatus;
+  updated_at?: string;
+}
+
+// ---- shared browser (Function → Browser; server/sharedbrowser.go) ----
+export interface SharedBrowserTab {
+  id: string;
+  url: string;
+  title: string;
+}
+
+export interface SharedBrowserStatus {
+  enabled: boolean;
+  running: boolean;
+  // True when the shared browser runs headed (ARTEX_BROWSER_HEADED plus DISPLAY).
+  headed: boolean;
+  error?: string;
+  tabs: SharedBrowserTab[];
+  viewed: string;
+  // The operator holds control; the agent's browser tools wait.
+  operator: boolean;
+  // Label of the agent run driving the browser, empty when idle.
+  agent: string;
+  profile_scope?: string;
+  captcha?: { kind: string; url: string; since: string };
+  width: number;
+  height: number;
+}
+
+export type SharedBrowserAction =
+  | "take"
+  | "release"
+  | "select_tab"
+  | "goto"
+  | "back"
+  | "forward"
+  | "reload"
+  | "new_tab"
+  | "close_tab";
+
+export interface SharedBrowserInput {
+  kind: "mouse" | "wheel" | "key" | "text";
+  type?: string;
+  x?: number;
+  y?: number;
+  button?: "left" | "middle" | "right" | "none";
+  clickCount?: number;
+  deltaX?: number;
+  deltaY?: number;
+  modifiers?: number;
+  key?: string;
+  code?: string;
+  text?: string;
+  keyCode?: number;
+}
+
+// Compact task/session badge data; full approval details are loaded on demand.
+export interface InterceptPendingSummary {
+  total: number;
+  agents: { agent_name: string; count: number }[];
 }

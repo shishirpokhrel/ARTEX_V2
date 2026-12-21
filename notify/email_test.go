@@ -3,32 +3,36 @@ package notify
 import (
 	"bufio"
 	"context"
+	"maps"
 
 	"net"
+	"net/mail"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
-// This file provides protocol-level tests for the email channel. Previously email.Send
-// had 0% coverage--the SMTP path had never been exercised by tests even though it has
-// the largest protocol surface and most failure modes of all six channels (handshake,
-// auth, envelope, and DATA each have distinct failure semantics).
+// This file adds the protocol-level tests for the email channel. Before it,
+// email.Send had zero coverage — no test case ever ran the whole SMTP path,
+// even though it is the channel with the largest protocol surface and the most
+// room for error (handshake, auth, envelope, and DATA each fail differently).
 //
-// We drive tests with a minimal in-process SMTP server instead of mocking net/smtp:
-// most risks in the email channel lie in talking to a real SMTP peer, and mocking that
-// away defeats the test.
+// It is driven by a minimal hand-rolled SMTP server rather than mocking
+// net/smtp: almost all of the email channel's risk lives in "talking to a real
+// SMTP server", and mocking that step away is equivalent to not testing it.
 
-// fakeSMTP is a minimal SMTP server supporting greet/EHLO/AUTH/MAIL/RCPT/DATA/QUIT,
-// returning configured reply codes for specific stages.
+// fakeSMTP is a just-good-enough SMTP server: it completes
+// greet/EHLO/AUTH/MAIL/RCPT/DATA/QUIT, and returns the reply codes each test
+// case asks for at specific stages.
 type fakeSMTP struct {
 	ln net.Listener
 
-	// rcptReply is the reply to RCPT TO; defaults to 250.
+	// rcptReply is the reply to RCPT TO; default 250.
 	rcptReply string
-	// mailReply is the reply to MAIL FROM; defaults to 250.
+	// mailReply is the reply to MAIL FROM; default 250.
 	mailReply string
-	// advertiseAuth advertises AUTH PLAIN in EHLO when true.
+	// advertiseAuth declares AUTH PLAIN support in EHLO when true.
 	advertiseAuth bool
 
 	mu       sync.Mutex
@@ -52,7 +56,7 @@ func (f *fakeSMTP) hostPort(t *testing.T) (string, int) {
 	t.Helper()
 	addr, ok := f.ln.Addr().(*net.TCPAddr)
 	if !ok {
-		t.Fatal("listener address is not TCP")
+		t.Fatal("not a TCP listen address")
 	}
 	return "127.0.0.1", addr.Port
 }
@@ -98,14 +102,16 @@ func (f *fakeSMTP) serve() {
 		f.record(line)
 		switch {
 		case strings.HasPrefix(line, "EHLO"), strings.HasPrefix(line, "HELO"):
-			// Omit STARTTLS so code takes the plaintext branch (testing envelope logic, not TLS).
+			// Do not advertise STARTTLS: force the code down the plaintext branch
+			// (the test targets envelope logic, not TLS).
 			w("250-fake.local")
 			if f.advertiseAuth {
 				w("250-AUTH PLAIN")
 			}
 			w("250 8BITMIME")
 		case strings.HasPrefix(line, "AUTH"):
-			// Simplified: PLAIN initial response may span lines; accept directly.
+			// Simplified: PLAIN's initial response may span multiple lines; just
+			// accept it.
 			w("235 2.7.0 Authentication successful")
 		case strings.HasPrefix(line, "MAIL FROM"):
 			w(f.mailReply)
@@ -146,9 +152,7 @@ func emailCfg(t *testing.T, f *fakeSMTP, extra map[string]any) map[string]any {
 		"from": "artex@example.com",
 		"to":   []any{"a@example.com", "b@example.com"},
 	}
-	for k, v := range extra {
-		cfg[k] = v
-	}
+	maps.Copy(cfg, extra)
 	return cfg
 }
 
@@ -160,43 +164,77 @@ func TestEmailSendDeliversFullMessage(t *testing.T) {
 	if _, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil {
 		t.Fatalf("delivery failed: %v", err)
 	}
-	// Envelope must include sender, both recipients, and DATA.
+	// The envelope stages must all happen: sender, both recipients, DATA.
 	for _, want := range []string{"MAIL FROM:<artex@example.com>", "RCPT TO:<a@example.com>", "RCPT TO:<b@example.com>", "DATA", "AUTH", "QUIT"} {
 		if !f.sawCommand(want) {
-			t.Errorf("missing %q in SMTP session, commands: %v", want, f.commands)
+			t.Errorf("SMTP session missing %q, actual commands: %v", want, f.commands)
 		}
 	}
-	// Body is base64-encoded HTML.
+	// The body is base64 HTML and must carry the real finding content (still
+	// recognizable after encoding).
 	body := f.body()
 	if body == "" {
-		t.Fatal("no body received during DATA stage")
+		t.Fatal("no body received in the DATA phase")
 	}
 	if !strings.Contains(body, "Content-Type: text/html") {
 		t.Errorf("missing Content-Type header:\n%s", body)
 	}
 	if !strings.Contains(body, "base64") {
-		t.Errorf("body is not base64-encoded (long HTML lines violate SMTP 1000-byte limit):\n%s", body)
+		t.Errorf("body not base64-encoded (long HTML lines would break SMTP's 1000-byte line limit):\n%s", body)
 	}
 	// All recipients must appear in the To header.
 	if !strings.Contains(body, "a@example.com, b@example.com") {
-		t.Errorf("To header missing all recipients:\n%s", body)
+		t.Errorf("To header does not include all recipients:\n%s", body)
+	}
+}
+
+// RFC 5322 section 3.6 requires a Date header, and every message should carry
+// a Message-ID. Not every submission server adds them, and spam filters
+// penalize mail without them.
+func TestEmailMessageHasDateAndMessageID(t *testing.T) {
+	ids := map[string]bool{}
+	for range 2 {
+		raw, err := buildEmailMessage("artex@example.com", []string{"a@example.com"}, singleMsg())
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := mail.ReadMessage(strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("message does not parse: %v\n%s", err, raw)
+		}
+		date, err := msg.Header.Date()
+		if err != nil {
+			t.Fatalf("missing or invalid Date header: %v\n%s", err, raw)
+		}
+		if d := time.Since(date); d < -time.Minute || d > time.Minute {
+			t.Errorf("Date %v is not the send time", date)
+		}
+		id := msg.Header.Get("Message-ID")
+		if !strings.HasPrefix(id, "<") || !strings.HasSuffix(id, "@example.com>") {
+			t.Errorf("Message-ID %q, want <...@example.com>", id)
+		}
+		ids[id] = true
+	}
+	if len(ids) != 2 {
+		t.Errorf("two messages share a Message-ID: %v", ids)
 	}
 }
 
 func TestEmailSendWithoutAuth(t *testing.T) {
-	// Do not send AUTH when no username is configured; some relays reject it.
+	// AUTH must not be sent when no account is configured — some relays reject
+	// because of it.
 	f := newFakeSMTP(t)
 	cfg := emailCfg(t, f, nil)
 	if _, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil {
 		t.Fatalf("delivery failed: %v", err)
 	}
 	if f.sawCommand("AUTH") {
-		t.Errorf("sent AUTH without configured credentials: %v", f.commands)
+		t.Errorf("AUTH sent despite no account configured: %v", f.commands)
 	}
 }
 
-// TestEmailSendClassifiesSMTPReplies directly verifies the audit fix:
-// 5xx is permanent failure, 4xx (greylisting) is retryable.
+// TestEmailSendClassifiesSMTPReplies directly verifies this audit fix:
+// 5xx is a permanent failure, 4xx (greylisting) is retryable.
 func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -205,10 +243,10 @@ func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 		permanent bool
 	}{
 		{"recipient permanently rejected with 550", "550 5.1.1 User unknown", "250 OK", true},
-		{"recipient greylisted with 450", "450 4.7.1 Greylisting in action", "250 OK", false},
-		{"recipient mailbox full with 452", "452 4.2.2 Mailbox full", "250 OK", false},
+		{"recipient hits 450 greylisting", "450 4.7.1 Greylisting in action", "250 OK", false},
+		{"recipient hits 452 mailbox full", "452 4.2.2 Mailbox full", "250 OK", false},
 		{"sender permanently rejected with 553", "250 OK", "553 5.1.3 Bad address", true},
-		{"sender temporary failure with 451", "250 OK", "451 4.3.0 Temporary failure", false},
+		{"sender hits 451 temporary error", "250 OK", "451 4.3.0 Temporary failure", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,23 +255,25 @@ func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 			f.mailReply = tc.mailReply
 			_, err := (emailChannel{}).Send(context.Background(), emailCfg(t, f, nil), singleMsg())
 			if err == nil {
-				t.Fatal("expected an error")
+				t.Fatal("should error")
 			}
 			if got := IsPermanent(err); got != tc.permanent {
-				t.Fatalf("wrong permanent classification: want %v, got %v (%v)", tc.permanent, got, err)
+				t.Fatalf("wrong permanent classification: want %v got %v (%v)", tc.permanent, got, err)
 			}
-			// Preserve server reply text so users know whether to contact mail admins or fix addresses.
+			// The server's original reply must be preserved, otherwise the user
+			// cannot tell whether to contact the server admin or fix the address.
 			if !strings.Contains(err.Error(), strings.Fields(tc.rcptReply)[0]) && !strings.Contains(err.Error(), strings.Fields(tc.mailReply)[0]) {
-				t.Errorf("error should preserve server reply code: %v", err)
+				t.Errorf("the error should keep the server's reply code: %v", err)
 			}
 		})
 	}
 }
 
 func TestEmailSendRefusesPlaintextCredentials(t *testing.T) {
-	// net/smtp PlainAuth refuses to send credentials over unencrypted connections (unless localhost).
-	// This is correct security behavior and must not be bypassed, while providing a helpful error.
-	// Trigger it with a non-localhost hostname.
+	// net/smtp's PlainAuth refuses to send credentials over an unencrypted
+	// connection (unless the target is localhost). That is **correct** security
+	// behavior and must not be bypassed; but the error must guide the user to a
+	// fix. A non-localhost hostname triggers it here.
 	f := newFakeSMTP(t)
 	f.advertiseAuth = true
 	_, port := f.hostPort(t)
@@ -247,17 +287,20 @@ func TestEmailSendRefusesPlaintextCredentials(t *testing.T) {
 	}
 	_, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg())
 	if err == nil {
-		t.Skip("local DNS resolved to local server, skipping (other tests unaffected)")
+		t.Skip("local DNS resolved to a local server, skipping (does not affect other cases)")
 	}
-	// Either connection failure or refusing plaintext credentials passes; must never silently send password.
+	// Either failing to connect or being refused to send credentials passes this
+	// assertion; the key is the password must **never** be sent silently.
 	if !IsPermanent(err) && !strings.Contains(err.Error(), "connect") {
-		t.Logf("error: %v (expected failure to connect for non-localhost)", err)
+		t.Logf("error: %v (failing to connect under non-localhost is expected)", err)
 	}
 }
 
 func TestEmailValidateReportsMissingFields(t *testing.T) {
-	// Email has the most config fields, and missing any one would otherwise fail only at delivery time;
-	// verify Validate catches each upfront and names the missing field.
+	// The email channel has the most config fields; missing any one only
+	// surfaces at delivery time. Here we confirm validation catches each one
+	// early. The assertion checks that "the error message mentions what is
+	// missing".
 	cases := []struct {
 		name string
 		cfg  map[string]any
@@ -271,68 +314,70 @@ func TestEmailValidateReportsMissingFields(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := (emailChannel{}).Validate(tc.cfg); err == nil {
-				t.Fatalf("expected validation failure: %v", tc.cfg)
+				t.Fatalf("should fail validation: %v", tc.cfg)
 			}
 		})
 	}
 }
 
-// TestEmailConfigTolerance covers tolerance in config parsing: JSONB stores numbers as float64,
-// but users may submit a port as a string or a single recipient string instead of an array.
+// TestEmailConfigTolerance covers config-reading tolerance: numbers in JSONB
+// are float64, but a user may enter the port as a string in the UI; arrays may
+// also be a single string.
 func TestEmailConfigTolerance(t *testing.T) {
 	cfg := map[string]any{
 		"host": "smtp.example.com",
-		"port": "587", // string port
+		"port": "587", // port as a string
 		"from": "a@b.c",
-		"to":   "d@e.f", // single string instead of array
-		"tls":  "true",  // string boolean
+		"to":   "d@e.f", // single string instead of an array
+		"tls":  "true",  // boolean as a string
 	}
 	if err := (emailChannel{}).Validate(cfg); err != nil {
-		t.Fatalf("should tolerate string-encoded values: %v", err)
+		t.Fatalf("should tolerate numbers in string form: %v", err)
 	}
 	if got := cfgInt(cfg, "port"); got != 587 {
-		t.Errorf("cfgInt failed to parse string port, got %d", got)
+		t.Errorf("cfgInt did not parse the string port, got %d", got)
 	}
 	if !cfgBool(cfg, "tls") {
-		t.Error("cfgBool failed to parse string \"true\"")
+		t.Error("cfgBool did not parse the string \"true\"")
 	}
 	if to := cfgStrings(cfg, "to"); len(to) != 1 || to[0] != "d@e.f" {
-		t.Errorf("cfgStrings failed to accept single string, got %v", to)
+		t.Errorf("cfgStrings did not accept a single string, got %v", to)
 	}
 }
 
 // TestFilterValidateRejectsTypo directly verifies the audit fix:
-// typos in MinSeverity must be rejected on write; otherwise the filter silently degrades to allow-all.
+// a misspelled threshold must be rejected at write time, otherwise the filter
+// silently fails open and pushes everything.
 func TestFilterValidateRejectsTypo(t *testing.T) {
 	good := []string{"", "low", "medium", "high", "critical"}
 	for _, s := range good {
 		if err := (Filter{MinSeverity: s}).Validate(); err != nil {
-			t.Errorf("valid threshold %q was rejected: %v", s, err)
+			t.Errorf("valid threshold %q rejected: %v", s, err)
 		}
 	}
-	// Realistic typos--all must be rejected.
+	// These are typos that really happen — all must be rejected.
 	for _, s := range []string{"hgih", "HIGH", "severe", "high ", "crit"} {
 		err := (Filter{MinSeverity: s}).Validate()
 		if err == nil {
-			t.Errorf("invalid threshold %q should be rejected (otherwise filter silently falls back to allow-all)", s)
+			t.Errorf("invalid threshold %q should be rejected (otherwise the filter silently fails open and pushes everything)", s)
 			continue
 		}
-		// Error message should guide the user to valid options.
+		// The error message must guide the user to a fix.
 		if !strings.Contains(err.Error(), "low") || !strings.Contains(err.Error(), "critical") {
-			t.Errorf("error message should list valid options, got %q", err.Error())
+			t.Errorf("the error message should list the valid values, got %q", err.Error())
 		}
 	}
 }
 
-// TestFilterValidateIsWriteTimeOnly verifies the strict-write, lenient-read contract:
-// legacy invalid values in the database must not break reading the channel config
-// (which would suddenly stop deliveries for existing channels).
+// TestFilterValidateIsWriteTimeOnly locks in the "strict on write, lenient on
+// read" split: a bad value already in the DB must not make the channel
+// unreadable (that would suddenly stop pushes for all historical channels).
 func TestFilterValidateIsWriteTimeOnly(t *testing.T) {
 	raw := []byte(`{"min_severity":"hgih"}`)
-	f := ParseFilter(raw) // must not error
+	f := ParseFilter(raw) // does not error
 	if f.MinSeverity != "hgih" {
-		t.Fatalf("read path should preserve raw value, got %q", f.MinSeverity)
+		t.Fatalf("the read path should keep it verbatim, got %q", f.MinSeverity)
 	}
-	// Channel can still evaluate events without panicking or blocking.
+	// And the channel can still judge events (no panic, no blocking).
 	_ = Match(f, Snapshot{Kind: EventFindingCreated, Severity: "critical"})
 }

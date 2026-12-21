@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,16 +12,51 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
+	"github.com/Autumn-27/artex/server/perm"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
 func (s *Server) evidenceStore() *evidence.Store {
 	return evidence.New(s.m.pg, s.m.traffic, filepath.Join(s.m.dir, "evidence"))
+}
+
+// scopedFindingRecorder extends *evidence.Store with task-scoped VerifiedScope
+// lookup over captured proxy exchanges so debrief FALSIFIED_CLAIMS citing curl,
+// WebFetch, or wire exchanges inherit exact secret-free scopes.
+type scopedFindingRecorder struct {
+	*evidence.Store
+}
+
+func (r scopedFindingRecorder) TrafficScopeForTask(ctx context.Context, taskID int64, trafficID string) (agent.VerifiedScope, bool, error) {
+	if r.Store == nil || r.Traffic == nil || r.Traffic.DB() == nil || taskID <= 0 || strings.TrimSpace(trafficID) == "" {
+		return agent.VerifiedScope{}, false, nil
+	}
+	var host, method, rawURL, reqHead string
+	var status int
+	err := r.Traffic.DB().QueryRowContext(ctx,
+		`SELECT COALESCE(e.host, ''), COALESCE(e.method, ''), COALESCE(e.url, ''), COALESCE(e.status, 0), COALESCE(b.req_head, '')
+		 FROM exchanges e
+		 LEFT JOIN exchange_bodies b ON b.id = e.id
+		 WHERE e.id = ? AND e.task_id = ?`,
+		strings.TrimSpace(trafficID), strconv.FormatInt(taskID, 10),
+	).Scan(&host, &method, &rawURL, &status, &reqHead)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return agent.VerifiedScope{}, false, nil
+		}
+		return agent.VerifiedScope{}, false, err
+	}
+	return agent.VerifiedScopeFromCapturedExchange(host, method, rawURL, reqHead, status, agent.VerifiedModeSequential), true, nil
+}
+
+func (s *Server) taskFindingRecorder() agent.FindingRecorder {
+	return scopedFindingRecorder{Store: s.evidenceStore()}
 }
 
 // Add only new optional properties; preserve edited descriptions, existing
@@ -79,15 +115,15 @@ WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
-func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
+func (s *Server) registerFindingTraffic(mux *apiMux) {
 	base := "/api/exploration/findings/{id}/traffic"
-	mux.HandleFunc("GET "+base, s.getFindingTraffic)
-	mux.HandleFunc("POST "+base, s.bindFindingTraffic)
-	mux.HandleFunc("PATCH "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("DELETE "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("PUT "+base+"/order", s.editFindingTraffic)
-	mux.HandleFunc("GET "+base+"/{binding_id}", s.getFindingTrafficDetail)
-	mux.HandleFunc("GET "+base+"/{binding_id}/body", s.getFindingTrafficBody)
+	s.handle(mux, "GET "+base, perm.Authenticated, s.getFindingTraffic)
+	s.handle(mux, "POST "+base, perm.Authenticated, s.bindFindingTraffic)
+	s.handle(mux, "PATCH "+base+"/{binding_id}", perm.Authenticated, s.editFindingTraffic)
+	s.handle(mux, "DELETE "+base+"/{binding_id}", perm.Authenticated, s.editFindingTraffic)
+	s.handle(mux, "PUT "+base+"/order", perm.Authenticated, s.editFindingTraffic)
+	s.handle(mux, "GET "+base+"/{binding_id}", perm.Authenticated, s.getFindingTrafficDetail)
+	s.handle(mux, "GET "+base+"/{binding_id}/body", perm.Authenticated, s.getFindingTrafficBody)
 }
 
 func evidenceError(w http.ResponseWriter, err error) {
@@ -128,7 +164,7 @@ func (s *Server) findingTrafficAccess(w http.ResponseWriter, r *http.Request, wr
 			return 0, false
 		}
 		if write && inherited {
-			writeErr(w, 403, "inherited findings are read-only; please edit in the source task")
+			writeErr(w, 403, "inherited findings are read-only; modify them in the source task")
 			return 0, false
 		}
 	}
@@ -171,10 +207,10 @@ func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body.Refs) == 0 {
-		writeErr(w, 400, "please select traffic")
+		writeErr(w, 400, "no traffic selected")
 		return
 	}
-	out, err := s.evidenceStore().Bind(r.Context(), id, body.Refs)
+	out, err := s.evidenceStore().BindAllowUnowned(r.Context(), id, body.Refs)
 	if err != nil {
 		evidenceError(w, err)
 		return
@@ -194,7 +230,7 @@ func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		Order   []string `json:"binding_ids"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil || body.Version == nil {
-		writeErr(w, 400, "version and valid request body are required")
+		writeErr(w, 400, "version and a valid request body are required")
 		return
 	}
 	var order []int64
@@ -240,7 +276,7 @@ type evidencePreview struct {
 
 func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnapshot, side string, offset, length int64) (out evidencePreview, err error) {
 	if offset < 0 || length < 0 {
-		return out, errors.New("offset and length must not be negative")
+		return out, errors.New("offset / length must not be negative")
 	}
 	if length == 0 || length > 8192 {
 		length = 8192
@@ -251,7 +287,7 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 	}
 	defer f.Close()
 	if offset > total {
-		return out, errors.New("offset exceeds body length")
+		return out, errors.New("offset exceeds the body length")
 	}
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
 		return out, err
@@ -276,7 +312,7 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 	if out.Binary {
 		out.Content = fmt.Sprintf("[binary body, %d bytes; download to view]", total)
 	} else {
-		out.Content = string(bytes.ToValidUTF8(raw, []byte("�")))
+		out.Content = string(bytes.ToValidUTF8(raw, []byte("")))
 	}
 	return out, nil
 }
@@ -366,8 +402,8 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) toolGetFindingTraffic() actool.CoreTool {
-	return roTool("get_finding_traffic", "Read real traffic evidence bound to a finding, regardless of the capture switch. For finding_id, use the standalone finding record ID returned in report_finding JSON (not the exploration node ID on the first line). Call without binding_id first to get the list and version; an empty list is normal - non-HTTP vulnerabilities such as TCP or uncaptured traffic can still be reported using text/command evidence without mandatory binding. When bindings exist, read the body in chunks by binding_id, side (request/response), and offset. When writing the report, pass the read version as evidence_version to update_finding_report (where finding_id still uses the exploration node ID).",
-		objSchema(map[string]any{"finding_id": strParam("Standalone finding record ID"), "binding_id": strParam("Binding ID from the list; omit to return the list"), "side": strParam("request or response, defaults to response"), "offset": map[string]any{"type": "integer"}, "length": map[string]any{"type": "integer"}}, "finding_id"),
+	return roTool("get_finding_traffic", "Read the real traffic evidence already bound to a finding; does not depend on the capture switch. finding_id is the standalone finding record ID returned by report_finding JSON (not the exploration node ID on the first line). First call without binding_id to get the list and its version; an empty list is normal — for non-HTTP findings such as TCP, or when nothing was captured, reports can still be written from text/command evidence and binding is not mandatory. When bindings exist, read the body in segments by binding_id, side (request/response), and offset. When writing the report, pass the version you read as evidence_version to update_finding_report, whose finding_id is still the exploration node ID.",
+		objSchema(map[string]any{"finding_id": strParam("standalone finding record ID"), "binding_id": strParam("binding ID from the list; omit to return the list"), "side": strParam("request or response, default response"), "offset": map[string]any{"type": "integer"}, "length": map[string]any{"type": "integer"}}, "finding_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				FindingID      json.RawMessage `json:"finding_id"`

@@ -2,15 +2,47 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var dreamerArchiveTables = [...]string{"task_dreamer_state", "task_dreamer_activity", "task_dreamer_batches"}
+
+// An archived task has no live settings row. Serialize with restore so late
+// usage lands either in the archive metadata or in the restored row, once.
+func (d *DB) recordLateDreamerUsage(ctx context.Context, taskID int64, input, output int) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var archived bool
+	err = tx.QueryRowContext(ctx, `SELECT t.archived_at IS NOT NULL FROM task_archives a
+JOIN tasks t ON t.id=a.task_id WHERE a.task_id=$1 FOR UPDATE OF a,t`, taskID).Scan(&archived)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	query := `UPDATE task_dreamer_state SET input_tokens=input_tokens+$2,output_tokens=output_tokens+$3 WHERE task_id=$1`
+	if archived {
+		query = `UPDATE task_archives SET aggregate_stats=aggregate_stats || jsonb_build_object(
+'dreamer_late_input',COALESCE((aggregate_stats->>'dreamer_late_input')::bigint,0)+$2,
+'dreamer_late_output',COALESCE((aggregate_stats->>'dreamer_late_output')::bigint,0)+$3)
+WHERE task_id=$1 AND data_counts->>'task_dreamer_state'='1'`
+	}
+	var updated int64
+	if err := tx.QueryRowContext(ctx, query+" RETURNING task_id", taskID, input, output).Scan(&updated); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 // CompleteTaskArchive performs the hot-store compaction only after the external
 // package has been fully written and checksummed. The task/exploration rows remain
@@ -49,6 +81,27 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	}
 	if state != Archiving || taskID != snapshot.TaskID || expID != snapshot.ExplorationID {
 		return fmt.Errorf("%w: archive snapshot identity/state mismatch", ErrTaskArchiveState)
+	}
+	// A setting or late usage charge may have committed while the package was
+	// being written. Roll back compaction rather than discard a newer value.
+	current, _, err := queryArchiveRows(tx, archiveDreamerState+" FOR UPDATE", taskID)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, snapshot.Tables["task_dreamer_state"]) {
+		return fmt.Errorf("%w: Dreamer settings changed during archive", ErrTaskArchiveState)
+	}
+	for _, table := range dreamerArchiveTables {
+		if len(snapshot.Tables[table]) == 0 {
+			return fmt.Errorf("%w: missing %s", ErrTaskArchiveFormatMismatch, table)
+		}
+		res, err := tx.Exec("DELETE FROM "+table+" WHERE task_id=$1", taskID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != snapshot.DataCounts[table] {
+			return fmt.Errorf("%w: %s changed during archive", ErrTaskArchiveState, table)
+		}
 	}
 	var dependent int64
 	err = tx.QueryRow(`SELECT child.id FROM task_relations relation
@@ -92,6 +145,7 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_asset_links WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_llm_profiles WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM planner_progress WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM exploration_nodes WHERE exploration_id=$1`, []any{expID}},
@@ -186,9 +240,11 @@ func (d *DB) restoreTaskArchive(
 	}
 	var taskID, expID int64
 	var state string
-	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state
+	var hasDreamer bool
+	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state,
+archive.data_counts ? 'task_dreamer_state'
 FROM task_archives archive JOIN tasks task ON task.id=archive.task_id
-WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID, &state); err != nil {
+WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID, &state, &hasDreamer); err != nil {
 		return nil, err
 	}
 	if state != Restoring || taskID != snapshot.TaskID || expID != snapshot.ExplorationID {
@@ -211,24 +267,59 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	categoryID, _ := jsonInt64(taskRow["category_id"])
 	if categoryID > 0 && !rowExists(tx, "task_categories", categoryID) {
 		taskRow["category_id"] = nil
-		warnings = append(warnings, fmt.Sprintf("Task category %d was deleted; restored as uncategorized", categoryID))
+		warnings = append(warnings, fmt.Sprintf("task category %d has been deleted; restored as uncategorized", categoryID))
 	}
 	companyID, _ := jsonInt64(taskRow["company_id"])
 	if companyID > 0 && !rowExists(tx, "companies", companyID) {
 		taskRow["company_id"] = nil
-		warnings = append(warnings, fmt.Sprintf("Task company %d was deleted; company association skipped", companyID))
+		warnings = append(warnings, fmt.Sprintf("task company %d has been deleted; company association skipped", companyID))
 	}
 	for _, key := range []string{"llm_profile_id", "active_llm_profile_id"} {
 		profileID, _ := jsonInt64(taskRow[key])
 		if profileID > 0 && !rowExists(tx, "llm_profiles", profileID) {
 			taskRow[key] = nil
-			warnings = append(warnings, fmt.Sprintf("LLM profile %d was deleted; removed from task configuration", profileID))
+			warnings = append(warnings, fmt.Sprintf("LLM profile %d has been deleted; removed from the task configuration", profileID))
 		}
 	}
 	if err := restoreExplorationStub(tx, snapshot.Tables["explorations"], expID); err != nil {
 		return nil, err
 	}
 	if err := restoreTaskStub(tx, taskRow, taskID, remainingTimeoutSeconds); err != nil {
+		return nil, err
+	}
+	missing := 0
+	for _, table := range dreamerArchiveTables {
+		raw, present := snapshot.Tables[table]
+		count, counted := snapshot.DataCounts[table]
+		if !present && !counted {
+			missing++
+			continue
+		}
+		if !present || !counted {
+			return nil, fmt.Errorf("%w: incomplete %s", ErrTaskArchiveFormatMismatch, table)
+		}
+		// Restrict every row to the archived task, including its opt-in.
+		query := "INSERT INTO " + table + " SELECT * FROM json_populate_recordset(NULL::" + table + ",$1::json) WHERE task_id=$2"
+		if table == "task_dreamer_state" {
+			query += " AND lease_token='' AND lease_until IS NULL"
+		}
+		res, err := tx.Exec(query, string(raw), taskID)
+		if err != nil {
+			return nil, fmt.Errorf("restore %s: %w", table, err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != count {
+			return nil, fmt.Errorf("%w: invalid %s rows", ErrTaskArchiveFormatMismatch, table)
+		}
+	}
+
+	// Legacy archives omit the entire group, including all three counts.
+	if missing != 0 && (hasDreamer || missing != len(dreamerArchiveTables)) {
+		return nil, fmt.Errorf("%w: incomplete Dreamer archive", ErrTaskArchiveFormatMismatch)
+	}
+	if _, err := tx.Exec(`UPDATE task_dreamer_state s SET
+input_tokens=s.input_tokens+(a.aggregate_stats->>'dreamer_late_input')::bigint,
+output_tokens=s.output_tokens+(a.aggregate_stats->>'dreamer_late_output')::bigint
+FROM task_archives a WHERE a.id=$1 AND a.task_id=s.task_id AND a.aggregate_stats ? 'dreamer_late_input'`, archiveID); err != nil {
 		return nil, err
 	}
 
@@ -246,6 +337,11 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
+	}
+	// Archives can predate migration 0016. Repair the graph and its digests
+	// before any restored node becomes visible to readers.
+	if _, err := tx.Exec(`SELECT repair_legacy_fact_captures($1)`, expID); err != nil {
+		return nil, fmt.Errorf("restore fact provenance: %w", err)
 	}
 	if warning, err := restoreTaskRelations(tx, taskID, remappedTables["task_relations"]); err != nil {
 		return nil, err
@@ -291,8 +387,10 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
-	if err := restoreInterceptRows(tx, remappedTables["intercept_pending"]); err != nil {
+	if warning, err := restoreInterceptRows(tx, remappedTables["intercept_pending"]); err != nil {
 		return nil, err
+	} else {
+		warnings = append(warnings, warning...)
 	}
 	warningsRaw, _ := json.Marshal(warnings)
 	if _, err := tx.Exec(`UPDATE task_archives SET warnings=$2,phase='database_restored',progress=85,error='' WHERE id=$1`, archiveID, string(warningsRaw)); err != nil {
@@ -361,28 +459,40 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 	return exists
 }
 
-func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
-	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
-	// defaults. Preserve compatibility with v3 archives predating side memory.
-	if (table == "side_question_sessions" || table == "side_question_requests") && len(raw) > 0 {
-		var rows []map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &rows); err != nil {
-			return err
-		}
-		field := "memory"
-		if table == "side_question_requests" {
-			field = "context_info"
-		}
-		for _, row := range rows {
+// archiveDefaults are the columns that did not exist when older archives were
+// written. json_populate_recordset inserts NULL for an absent key, bypassing the
+// SQL default, and a NOT NULL column then rejects the whole restore.
+var archiveDefaults = map[string]map[string]string{
+	"side_question_sessions": {"memory": `{}`},
+	"side_question_requests": {"context_info": `{}`},
+	"findings":               {"report_state": `"none"`},
+}
+
+// fillArchiveDefaults restores the default of a column an older archive
+// predates, so a restore keeps working across schema additions.
+func fillArchiveDefaults(table string, raw json.RawMessage) (json.RawMessage, error) {
+	defaults, ok := archiveDefaults[table]
+	if !ok || len(raw) == 0 {
+		return raw, nil
+	}
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		for field, def := range defaults {
 			if len(row[field]) == 0 || string(row[field]) == "null" {
-				row[field] = json.RawMessage(`{}`)
+				row[field] = json.RawMessage(def)
 			}
 		}
-		var err error
-		raw, err = json.Marshal(rows)
-		if err != nil {
-			return err
-		}
+	}
+	return json.Marshal(rows)
+}
+
+func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
+	raw, err := fillArchiveDefaults(table, raw)
+	if err != nil {
+		return err
 	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
@@ -396,7 +506,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	if rawRowCount(raw) == 0 {
 		return nil
 	}
-	_, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
+	_, err = tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
 	return err
 }
 
@@ -445,7 +555,15 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
 			row["company_id"] = nil
 			row["company_source"] = "explicit"
-			warnings = append(warnings, fmt.Sprintf("Asset %d's company %d was deleted; restored as unassigned", oldID, companyID))
+			warnings = append(warnings, fmt.Sprintf("asset %d's company %d has been deleted; restored as unaffiliated", oldID, companyID))
+		}
+		// Archives taken before normalizeURL stripped userinfo can hold
+		// http://user:pass@host URLs. Normalise like the live upserts so the
+		// restore neither stores the credential nor misses the clean row.
+		if typeName, _ := row["type"].(string); typeName == "service" || typeName == "endpoint" {
+			if rawURL, ok := row["url"].(string); ok {
+				row["url"] = normalizeURL(rawURL)
+			}
 		}
 		if existing, found, err := findArchiveAssetNaturalID(tx, row); err != nil {
 			return nil, nil, err
@@ -462,7 +580,7 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 				return nil, nil, err
 			}
 			row["id"] = candidate
-			warnings = append(warnings, fmt.Sprintf("Asset ID %d is already in use; restored as %d", oldID, candidate))
+			warnings = append(warnings, fmt.Sprintf("asset ID %d is already taken; restored as %d", oldID, candidate))
 		}
 		row["task_ids"] = mergeJSONTaskID(row["task_ids"], taskID)
 		assetRaw, _ := json.Marshal(row)
@@ -546,9 +664,7 @@ func findArchiveAssetNaturalID(tx *sql.Tx, row map[string]any) (int64, bool, err
 
 func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[int64]int64) (map[string]json.RawMessage, error) {
 	out := make(map[string]json.RawMessage, len(tables))
-	for name, raw := range tables {
-		out[name] = raw
-	}
+	maps.Copy(out, tables)
 	for _, table := range []string{"exploration_anchors", "task_asset_links"} {
 		rows, err := decodeArchiveRows(tables[table])
 		if err != nil {
@@ -603,7 +719,7 @@ func restoreTaskRelations(tx *sql.Tx, taskID int64, raw json.RawMessage) ([]stri
 	for _, row := range rows {
 		sourceID, ok := jsonInt64(row["source_task_id"])
 		if !ok || !liveTaskExists(tx, sourceID) {
-			warnings = append(warnings, fmt.Sprintf("Source task %d is unavailable; inheritance relation skipped", sourceID))
+			warnings = append(warnings, fmt.Sprintf("source task %d is unavailable; inheritance skipped", sourceID))
 			continue
 		}
 		created, _ := row["created_at"].(string)
@@ -623,8 +739,11 @@ func restoreTaskScopes(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	kept := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
-			warnings = append(warnings, fmt.Sprintf("Company %d was deleted; associated scope skipped", companyID))
+			warnings = append(warnings, fmt.Sprintf("company %d has been deleted; associated scope skipped", companyID))
 			continue
+		}
+		if _, ok := row["approved_by_operator"]; !ok {
+			row["approved_by_operator"] = false
 		}
 		kept = append(kept, row)
 	}
@@ -646,7 +765,7 @@ func restoreTaskLLMProfiles(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	for _, row := range rows {
 		profileID, ok := jsonInt64(row["profile_id"])
 		if !ok || !rowExists(tx, "llm_profiles", profileID) {
-			warnings = append(warnings, fmt.Sprintf("LLM profile %d was deleted; profile chain entry skipped", profileID))
+			warnings = append(warnings, fmt.Sprintf("LLM profile %d has been deleted; chain entry skipped", profileID))
 			continue
 		}
 		taskID, _ := jsonInt64(row["task_id"])
@@ -666,42 +785,106 @@ func restoreTaskLLMProfiles(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	return warnings, nil
 }
 
-func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
+func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	rows, err := decodeArchiveRows(raw)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	warnings := []string{}
+	// Existence of each referenced rule/conversation is checked once, however
+	// many archived rows point at it, and each deleted reference warns once.
+	exists := map[string]bool{}
 	for _, row := range rows {
 		// Archives predating approval snapshots lack this NOT NULL column.
 		if source, _ := row["decision_source"].(string); source == "" {
 			source = "unknown"
 			if row["rule_id"] != nil {
 				source = "rule"
-			} else if reason, _ := row["reason"].(string); strings.HasPrefix(reason, "[Model]") {
+			} else if reason, _ := row["reason"].(string); isModelReason(reason) {
 				source = "model"
 			}
 			row["decision_source"] = source
 		}
+		// Archives predating decided_by lack this NOT NULL column too.
+		if row["decided_by"] == nil {
+			row["decided_by"] = ""
+		}
 		if status, _ := row["status"].(string); status == "pending" {
 			row["status"] = "timeout"
-			row["reason"] = "Approval timed out while task was archived"
+			row["decided_by"] = "system"
+			row["reason"] = "approval timed out while the task was archived"
 			row["decided_at"] = time.Now().UTC()
 			if audit, ok := row["audit"].(map[string]any); ok {
 				audit["effective_action"] = "deny"
-				audit["decision_reason"] = "Approval timed out while task was archived"
+				audit["decision_reason"] = "approval timed out while the task was archived"
 				audit["execution_status"] = "not_executed"
 			}
 		} else if audit, ok := row["audit"].(map[string]any); ok && audit["execution_status"] == "awaiting_result" {
 			// An archived run cannot resume its former result callback.
 			audit["execution_status"] = "unknown"
 		}
+		// A rule or conversation deleted while the task was archived leaves a
+		// stale foreign key in the snapshot: inserting it as-is fails the
+		// whole restore, and every retry replays the same insert. Null the
+		// reference instead, mirroring ON DELETE SET NULL for rule_id and
+		// preserving the audit row for conversation_id. This runs after the
+		// decision_source backfill so a legacy row still records that a rule
+		// made the decision even when that rule is gone.
+		for _, ref := range []struct{ key, table, label string }{
+			{"rule_id", "intercept_rules", "intercept rule"},
+			{"conversation_id", "conversations", "conversation"},
+		} {
+			id, ok := jsonInt64(row[ref.key])
+			if !ok || id <= 0 {
+				continue
+			}
+			cacheKey := ref.table + "/" + strconv.FormatInt(id, 10)
+			live, checked := exists[cacheKey]
+			if !checked {
+				var err error
+				live, err = lockArchivedReference(tx, ref.table, id)
+				if err != nil {
+					return nil, err
+				}
+				exists[cacheKey] = live
+				if !live {
+					warnings = append(warnings, fmt.Sprintf("%s %d has been deleted; restored approval history no longer references it", ref.label, id))
+				}
+			}
+			if !live {
+				row[ref.key] = nil
+			}
+		}
 	}
 	if len(rows) == 0 {
-		return nil
+		return warnings, nil
 	}
 	encoded, _ := json.Marshal(rows)
 	_, err = tx.Exec(`INSERT INTO intercept_pending SELECT * FROM json_populate_recordset(NULL::intercept_pending,$1::json)`, string(encoded))
-	return err
+	return warnings, err
+}
+
+// lockArchivedReference reports whether an intercept_pending foreign key
+// parent (an intercept rule or a conversation) still exists, and holds it
+// for the rest of the restore transaction. FOR KEY SHARE keeps the parent
+// from being deleted between this check and the restore INSERT, which would
+// otherwise fail the whole restore with SQLSTATE 23503, while still allowing
+// concurrent shared access and non-key updates. Only sql.ErrNoRows means the
+// parent is gone; any other error is a genuine query failure and propagates
+// instead of being mistaken for a deleted parent.
+func lockArchivedReference(tx *sql.Tx, table string, id int64) (bool, error) {
+	if table != "intercept_rules" && table != "conversations" {
+		return false, fmt.Errorf("unsupported archived reference table %q", table)
+	}
+	var lockedID int64
+	err := tx.QueryRow(`SELECT id FROM `+table+` WHERE id=$1 FOR KEY SHARE`, id).Scan(&lockedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func liveTaskExists(tx *sql.Tx, id int64) bool {
@@ -759,6 +942,13 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return fmt.Errorf("%w: task %d", ErrTaskArchiveDeleteBlocked, dependent)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	// As in DeleteTaskCascadePrepared: pins stay as revoked history.
+	if err := revokeTaskPins(tx, taskID); err != nil {
+		return err
+	}
+	if err := settleTaskTargetRequests(tx, taskID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1 AND archived_at IS NOT NULL`, taskID); err != nil {

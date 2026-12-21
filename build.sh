@@ -8,7 +8,7 @@
 #   ARTEX_TARGET_OS=linux             One target OS in single-target mode.
 #   ARTEX_TARGET_ARCH=amd64           One target arch in single-target mode.
 #   ARTEX_TARGETS=linux/amd64,...     Comma-separated targets for multi-target mode.
-#   ARTEX_BUILD_VERSION=v0.3.3        Version embedded in the binary and archive name.
+#   ARTEX_BUILD_VERSION=vX.Y.Z        Version embedded in the binary and archive name.
 #   ARTEX_OUTPUT=/path/to/artex       Explicit binary path in single-target mode.
 #   ARTEX_OUTPUT_DIR=dist             Directory for default binary paths.
 #   ARTEX_PACKAGE=1                   Create a zip archive for each target.
@@ -30,18 +30,18 @@ die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'EOF'
 Usage:
-  ./build.sh                         Build for current OS and architecture
-  ./build.sh --target linux/amd64   Build for a specific target
+  ./build.sh                         Build for the current OS and architecture
+  ./build.sh --target linux/amd64   Build one specific target
   ./build.sh --release               Build and package all supported targets
 
 Options:
-  --release              Build amd64/arm64 targets for Linux, macOS, and Windows and create zip archives
+  --release              Build the amd64/arm64 targets for Linux, macOS, and Windows, and generate zips
   --target OS/ARCH       Set a single target, e.g. windows/amd64
-  --upx                  Force UPX binary compression (may affect compatibility on some Linux environments)
-  --no-compress          Skip UPX; only strip via Go linker and compress zip
-  --help                 Show this help message
+  --upx                  Force UPX compression of the binary (may affect compatibility on some Linux environments)
+  --no-compress          No UPX; use only Go linker trimming and zip compression
+  --help                 Show this help
 
-Override the multi-target list via ARTEX_TARGETS, e.g.:
+The multi-target list can be overridden via ARTEX_TARGETS, e.g.:
   ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 EOF
 }
@@ -67,7 +67,7 @@ while [ "$#" -gt 0 ]; do
           ARTEX_TARGET_ARCH="${target_arg##*/}"
           ARTEX_TARGETS="$target_arg"
           ;;
-        *) die "Target must be OS/ARCH, e.g. linux/amd64" ;;
+        *) die "target must be OS/ARCH, e.g. linux/amd64" ;;
       esac
       shift 2
       ;;
@@ -83,11 +83,11 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    *) die "Unknown argument: $1 (use --help to view usage)" ;;
+    *) die "unknown argument: $1 (use --help for usage)" ;;
   esac
 done
 
-command -v go >/dev/null 2>&1 || die "Go not found (this project requires Go 1.26 or later)"
+command -v go >/dev/null 2>&1 || die "Go not detected (the project requires Go 1.26 or newer)"
 
 ARTEX_GOSUMDB="${ARTEX_GOSUMDB:-sum.golang.org}"
 if [ -z "${ARTEX_BUILD_VERSION:-}" ]; then
@@ -97,8 +97,16 @@ if [ -z "${ARTEX_BUILD_VERSION:-}" ]; then
     ARTEX_BUILD_VERSION="dev"
   fi
 fi
-# Release tags are commonly passed as v0.3.3; keep the binary version consistent.
+# Release tags are commonly passed with a v prefix; keep the binary version consistent.
 ARTEX_BUILD_VERSION="${ARTEX_BUILD_VERSION#v}"
+# Source revision, shown by /health and the UI next to the version. Docker builds
+# pass it explicitly because the build context has no .git; a local build derives
+# it from the checkout.
+ARTEX_REVISION="${ARTEX_REVISION:-}"
+if [ -z "$ARTEX_REVISION" ] && command -v git >/dev/null 2>&1 \
+   && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  ARTEX_REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
+fi
 ARTEX_OUTPUT_DIR="${ARTEX_OUTPUT_DIR:-dist}"
 ARTEX_PACKAGE_DIR="${ARTEX_PACKAGE_DIR:-$ARTEX_OUTPUT_DIR}"
 ARTEX_UPX_ARGS="${ARTEX_UPX_ARGS:---best --lzma}"
@@ -114,11 +122,17 @@ fi
 if [ "${ARTEX_SKIP_FRONTEND:-0}" = "1" ]; then
   [ -d server/webui/dist ] || die "ARTEX_SKIP_FRONTEND=1 but server/webui/dist does not exist"
 else
-  command -v npm >/dev/null 2>&1 || die "npm not found (Node.js/npm is required for static frontend build)"
-  command -v rsync >/dev/null 2>&1 || die "rsync not found"
+  command -v npm >/dev/null 2>&1 || die "npm not detected (building the frontend static assets requires Node.js/npm)"
+  # Next.js 16 requires Node >= 20.9; CI and the Dockerfile use Node 22.
+  node_ver="$(node --version 2>/dev/null | sed 's/^v//')"
+  node_major="${node_ver%%.*}"; node_rest="${node_ver#*.}"; node_minor="${node_rest%%.*}"
+  if [ -z "$node_major" ] || [ "$node_major" -lt 20 ] || { [ "$node_major" -eq 20 ] && [ "${node_minor:-0}" -lt 9 ]; }; then
+    die "Node.js >= 20.9 is required to build the frontend (found ${node_ver:-none}); Node 22 LTS recommended. Install via nvm/fnm/NodeSource, or set ARTEX_SKIP_FRONTEND=1 to reuse server/webui/dist."
+  fi
+  command -v rsync >/dev/null 2>&1 || die "rsync not detected"
   info "Building frontend static assets"
   if [ "${ARTEX_SKIP_NPM_CI:-0}" != "1" ]; then
-    (cd web && npm ci)
+    (cd web && npm ci --ignore-scripts)
   fi
   (cd web && npm run build:static)
   info "Syncing frontend assets to server/webui/dist"
@@ -140,9 +154,9 @@ compress_binary() {
 
   if ! command -v upx >/dev/null 2>&1; then
     if [ "$ARTEX_COMPRESS" = "required" ]; then
-      die "ARTEX_COMPRESS=required but upx was not found"
+      die "ARTEX_COMPRESS=required but upx was not detected"
     fi
-    warn "upx not found, keeping linker-stripped binary: $binary"
+    warn "upx not detected; keeping the linker-compressed result: $binary"
     return 0
   fi
 
@@ -154,11 +168,11 @@ compress_binary() {
     if [ "$ARTEX_COMPRESS" = "required" ]; then
       die "UPX compression failed: $binary"
     fi
-    warn "UPX does not support this target format, keeping uncompressed binary: $binary"
+    warn "UPX does not support this target format; keeping the uncompressed binary: $binary"
     return 0
   fi
   after=$(wc -c < "$binary" | tr -d ' ')
-  ok "UPX compression complete: $binary (${before} -> ${after} bytes)"
+  ok "UPX compression done: $binary (${before} -> ${after} bytes)"
 }
 
 package_binary() {
@@ -169,13 +183,17 @@ package_binary() {
   package_root="${ARTEX_PACKAGE_DIR}/${package_name}"
   archive="${ARTEX_PACKAGE_DIR}/${package_name}.zip"
 
-  command -v zip >/dev/null 2>&1 || die "zip is required for packaging"
+  command -v zip >/dev/null 2>&1 || die "packaging requires zip"
   rm -rf "$package_root" "$archive"
   mkdir -p "$package_root"
-  cp "$binary" "$package_root/"
-  # The supervisor start script is the official entry point: one-click updates from
-  # the web UI rely on it to restart the process after exit. Running the artex binary
-  # directly will not restart it after an update. Only include the script for the target OS.
+  # ARTEX_OUTPUT controls the build path, but the launchers use a fixed name.
+  local packaged_binary=artex
+  if [ "$goos" = windows ]; then packaged_binary=artex.exe; fi
+  cp "$binary" "$package_root/$packaged_binary"
+  # The guardian start script is the official entry point: the page's one-click
+  # update relies on it to relaunch the process after it exits; running the artex
+  # binary directly means it never comes back up after an update. Ship only the one
+  # matching the target OS.
   if [ "$goos" = "windows" ]; then
     cp start.bat "$package_root/"
   else
@@ -183,6 +201,8 @@ package_binary() {
     chmod +x "$package_root/start.sh"
   fi
   cp -R skills "$package_root/"
+  cp -R wordlists "$package_root/"
+  rm -rf "$package_root/wordlists/seclists" "$package_root/wordlists/upstream" "$package_root/wordlists/.cache"
   cp config.example.json "$package_root/"
   if [ -f README.md ]; then cp README.md "$package_root/"; fi
   (cd "$ARTEX_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")
@@ -194,13 +214,13 @@ build_target() {
   target="$1"
   case "$target" in
     */*) ;;
-    *) die "Invalid target: $target (must be OS/ARCH)" ;;
+    *) die "invalid target: $target (must be OS/ARCH)" ;;
   esac
   goos="${target%%/*}"
   goarch="${target##*/}"
   case "$goos" in
     linux|darwin|windows) ;;
-    *) die "Unsupported OS: $goos (supported: linux, darwin, windows)" ;;
+    *) die "unsupported OS: $goos (supported: linux, darwin, windows)" ;;
   esac
 
   binary_name="artex"
@@ -212,7 +232,9 @@ build_target() {
   fi
   mkdir -p "$(dirname "$output")"
 
-  info "Building ${goos}/${goarch}, version ${ARTEX_BUILD_VERSION}"
+  info "Compiling ${goos}/${goarch}, version ${ARTEX_BUILD_VERSION}${ARTEX_REVISION:+ (${ARTEX_REVISION:0:12})}"
+  LDFLAGS="-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}"
+  [ -n "${ARTEX_REVISION:-}" ] && LDFLAGS="${LDFLAGS} -X main.revision=${ARTEX_REVISION}"
   GOSUMDB="$ARTEX_GOSUMDB" \
   CGO_ENABLED=0 \
   GOOS="$goos" \
@@ -220,7 +242,7 @@ build_target() {
   go build \
     -tags embedui \
     -trimpath \
-    -ldflags "-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}" \
+    -ldflags "${LDFLAGS}" \
     -o "$output" \
     ./cmd/artex
 
@@ -238,7 +260,7 @@ write_checksums() {
   elif command -v shasum >/dev/null 2>&1; then
     (cd "$ARTEX_PACKAGE_DIR" && for archive in *.zip; do shasum -a 256 "$archive"; done > "$(basename "$checksum_file")")
   else
-    warn "sha256sum or shasum not found, skipping SHA256SUMS"
+    warn "Neither sha256sum nor shasum detected; skipping SHA256SUMS"
     return 0
   fi
   ok "Checksum file: $checksum_file"
@@ -251,7 +273,7 @@ old_ifs="$IFS"
 IFS=','
 read -r -a targets <<< "$ARTEX_TARGETS"
 IFS="$old_ifs"
-[ "${#targets[@]}" -gt 0 ] || die "ARTEX_TARGETS cannot be empty"
+[ "${#targets[@]}" -gt 0 ] || die "ARTEX_TARGETS must not be empty"
 for target in "${targets[@]}"; do
   target="${target//[[:space:]]/}"
   [ -n "$target" ] || continue

@@ -3,8 +3,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -13,6 +14,8 @@ import (
 )
 
 const maxBatchControlIDs = 100
+
+var errLocalPauseIncomplete = errors.New("local pause is incomplete; retry pause before resuming")
 
 type taskControlResult struct {
 	ID     string `json:"id"`
@@ -94,6 +97,14 @@ func (s *Server) applyTaskControl(t *Task, action string) (taskControlResult, er
 }
 
 func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause error) (taskControlResult, error) {
+	return s.applyTaskControlWithCauseCheck(t, action, pauseCause, nil)
+}
+
+// applyTaskControlWithCauseCheck is applyTaskControlWithCause with an optional
+// check executed after acquiring concMu and before any pause is authorized.
+// Target-health uses it to revalidate its outage and execution generation at
+// the final control boundary.
+func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCause error, check func() error) (taskControlResult, error) {
 	if t == nil {
 		return taskControlResult{}, fmt.Errorf("task not found")
 	}
@@ -102,19 +113,24 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	case "pause":
 		s.concMu.Lock()
 		defer s.concMu.Unlock()
+		if check != nil {
+			if err := check(); err != nil {
+				return out, err
+			}
+		}
 		current, exists := s.m.Task(t.ID)
 		if !exists || current != t || s.engine.IsDeleting(t.ID) {
-			return out, fmt.Errorf("task is being deleted and cannot be controlled")
+			return out, fmt.Errorf("task is being deleted, control unavailable")
 		}
 		if !s.engine.beginTaskOperation(t.ID) {
-			return out, fmt.Errorf("task is being deleted and cannot be controlled")
+			return out, fmt.Errorf("task is being deleted, control unavailable")
 		}
 		defer s.engine.decInflight(t.ID)
 		lifecycle := t.lifecycleSnapshot()
 		if isTerminalStatus(lifecycle.Status) {
-			return out, fmt.Errorf("terminal task cannot be paused")
+			return out, fmt.Errorf("cannot pause a task in a terminal state")
 		}
-		if lifecycle.Paused {
+		if lifecycle.Paused && !t.localPauseIncomplete {
 			return out, fmt.Errorf("task is already paused")
 		}
 		wasQueued := lifecycle.Queued
@@ -122,34 +138,89 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if pauseCause == nil {
 			pauseCause = agent.AbortPausedByUser
 		}
-		s.engine.Pause(t.ID, pauseCause)
-		if err := s.m.ApplyTaskPause(t.ID); err != nil {
-			if !wasEnginePaused && !wasQueued {
+		cleanupErr := s.engine.pause(t.ID, pauseCause)
+		if cleanupErr != nil {
+			t.localPauseIncomplete = true
+		}
+		var persistErr error
+		if !lifecycle.Paused {
+			persistErr = s.m.ApplyTaskPause(t.ID)
+		}
+		if persistErr != nil {
+			// A failed local cleanup keeps the pause in place until a retry
+			// succeeds. A sandbox safety pause also keeps its engine barrier.
+			if !t.localPauseIncomplete && !wasEnginePaused && !wasQueued && !errors.Is(pauseCause, agent.AbortSandboxUnavailable) {
 				s.engine.Resume(t)
 			}
-			return out, err
+			if t.localPauseIncomplete || errors.Is(pauseCause, agent.AbortSandboxUnavailable) {
+				s.cancelTaskChat(t.ID, pauseCause)
+			}
+			return out, errors.Join(persistErr, cleanupErr)
 		}
-		// Main Agent is independently cancellable. Only cancel its current turn
-		// after the persistent pause commits, so a failed control request is fully
-		// compensated and does not lose an otherwise valid conversation turn.
+		// The pause is persisted. Cancel the independent chat turn as well.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 		out.Paused, out.Status = true, "paused"
+		if cleanupErr != nil {
+			return out, fmt.Errorf("task paused; retry pause to finish local process cleanup: %w", cleanupErr)
+		}
+		t.localPauseIncomplete = false
 		go s.reconcileConcurrency()
 	case "resume":
+		// Admission lifts the pause through Engine.Resume, or keeps it as the
+		// queue barrier until the task is dequeued. Then the operator's resume
+		// also clears the planner recovery state.
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err
 		}
+		if s.engine.beginTaskOperation(t.ID) {
+			s.engine.ResumePlanning(t)
+			s.engine.decInflight(t.ID)
+		}
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
+	case "resume_planning":
+		// A paused task takes the full resume, which clears the planner
+		// recovery state as well. Otherwise only planning is resumed.
+		if t.lifecycleSnapshot().Paused {
+			return s.applyTaskControlWithCause(t, "resume", pauseCause)
+		}
+		s.concMu.Lock()
+		defer s.concMu.Unlock()
+		current, exists := s.m.Task(t.ID)
+		if !exists || current != t || s.engine.IsDeleting(t.ID) {
+			return out, fmt.Errorf("task is being deleted, control unavailable")
+		}
+		if !s.engine.beginTaskOperation(t.ID) {
+			return out, fmt.Errorf("task is being deleted, control unavailable")
+		}
+		defer s.engine.decInflight(t.ID)
+		lifecycle := t.lifecycleSnapshot()
+		if isTerminalStatus(lifecycle.Status) {
+			return out, fmt.Errorf("a terminal task cannot resume planning")
+		}
+		if t.localPauseIncomplete {
+			return out, errLocalPauseIncomplete
+		}
+		if lifecycle.Paused {
+			return out, fmt.Errorf("task was paused meanwhile, resume it instead")
+		}
+		// A queued task keeps its Engine pause: it is the admission barrier,
+		// lifted when the task is dequeued.
+		if !lifecycle.Queued {
+			s.engine.Resume(t)
+		}
+		s.engine.ResumePlanning(t)
+		out.Queued = lifecycle.Queued
+		out.Status = map[bool]string{true: "queued", false: "running"}[lifecycle.Queued]
 	default:
-		return out, fmt.Errorf("action must be pause|resume")
+		return out, fmt.Errorf("action must be pause|resume|resume_planning")
 	}
-	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "paused", "resume": "resumed"}[action])
+	slog.Info("[task] task state changed", "task_id", t.ID, "action", map[string]string{"pause": "paused", "resume": "resumed", "resume_planning": "planning resumed"}[action])
 	return out, nil
 }
 
-// intentSummaryOf extracts the summary from an intent's payload so deletion notifications can archive it before the intent node disappears (hard delete).
+// intentSummaryOf extracts the summary from the intent payload so the deletion notification has a record before the intent node disappears (hard delete).
 func intentSummaryOf(n *db.Node) string {
 	if n == nil {
 		return ""
@@ -171,7 +242,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 	}
 	if node == nil {
 		if inherited, sourceErr := t.Store.GetNodeWithSources(iid); sourceErr == nil && inherited != nil && inherited.Inherited {
-			return out, fmt.Errorf("inherited intent is read-only and cannot be controlled")
+			return out, fmt.Errorf("inherited intents are read-only and cannot be controlled")
 		}
 		return out, fmt.Errorf("intent not found")
 	}
@@ -179,12 +250,18 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		return out, fmt.Errorf("node is not an intent")
 	}
 	switch action {
-	case "pause":
+	case "pause", "pause_handoff":
 		if node.State != "running" {
 			return out, fmt.Errorf("only running intents can be paused")
 		}
-		if err := s.engine.ControlWork(ctx, iid, "pause"); err != nil {
-			return out, err
+		var ctrlErr error
+		if action == "pause_handoff" {
+			ctrlErr = s.engine.ControlWorkWithCause(ctx, iid, "pause", agent.AbortOperatorHandoff)
+		} else {
+			ctrlErr = s.engine.ControlWork(ctx, iid, "pause")
+		}
+		if ctrlErr != nil {
+			return out, ctrlErr
 		}
 		out.State = "paused"
 	case "resume":
@@ -196,23 +273,23 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 			return out, err
 		}
 		if !changed {
-			return out, fmt.Errorf("%w: intent is no longer in paused state", db.ErrIntentStateConflict)
+			return out, fmt.Errorf("%w: intent is no longer in the paused state", db.ErrIntentStateConflict)
 		}
 		t.Notify()
 		out.State = "open"
 	case "cancel":
 		// Deletion supports two modes:
-		//   soft (default, soft delete): sets the intent to state='deleted' and records the reason in delete_reason,
-		//     preserving the intent node and all outputs/lineage without attaching another fact to the graph.
-		//   hard (hard delete): physically deletes the intent and exclusive descendant nodes supported only by it
-		//     (cascading to leaves) to avoid orphaned data; shared nodes, goals, and task root facts are preserved.
-		// Both modes notify the planner via a cancelled trigger (intent summary + deletion reason) so it can replan.
+		//   soft (default, soft delete): the intent moves to state='deleted', the deletion
+		//     reason goes into the delete_reason field; the intent node and all outputs/lineage are kept, and no extra fact is hung on the graph.
+		//   hard (hard delete): physically deletes the intent and the exclusive descendants "supported only by it" (cascading to leaves),
+		//     avoiding orphaned data; shared nodes, goals, and the task root fact are kept.
+		// Both modes use the cancelled trigger to inform the planner (intent content + deletion reason) so it can replan accordingly.
 		if node.State != "running" && node.State != "paused" && node.State != "open" {
-			return out, fmt.Errorf("only open, running, or paused intents can be deleted")
+			return out, fmt.Errorf("only open/running/paused intents can be deleted")
 		}
 		reason = strings.TrimSpace(reason)
 		if reason == "" {
-			return out, fmt.Errorf("please provide a deletion reason")
+			return out, fmt.Errorf("a deletion reason is required")
 		}
 		if node.State == "running" {
 			if err := s.engine.ControlWork(ctx, iid, "cancel"); err != nil {
@@ -228,7 +305,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 			s.cancelWorkerSide(t.ID, t.ExpID, iid)
 			t.NotifyCancelled(iid, summary, reason)
 			out.Deleted = &cleanup
-			out.State = "" // node deleted; frontend removes it from the list based on Deleted
+			out.State = "" // node deleted; the frontend removes it from the list via Deleted
 		} else {
 			if _, err := t.Store.SoftDeleteIntent(iid, reason); err != nil {
 				return out, err

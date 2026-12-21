@@ -3,11 +3,12 @@
 import * as React from "react";
 
 import { ExplorationGraph } from "@/components/exploration-graph";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { Edge, TaskNode } from "@/lib/types";
 
 // FindingLineageView renders the exploration sub-graph from the task's initial
-// node down to this finding's node — the same attack path graph canvas as the task graph,
+// node down to this finding's node — the same exploration graph canvas as the task graph,
 // scoped to just this finding's lineage.
 export function FindingLineageView({ findingId }: { findingId: string }) {
   const [nodes, setNodes] = React.useState<TaskNode[]>([]);
@@ -23,7 +24,7 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
         setNodes(g.nodes ?? []);
         setEdges(g.edges ?? []);
       })
-      .catch(() => {})
+      .catch((error) => console.error("Failed to load finding lineage:", error))
       .finally(() => {
         if (alive) setLoaded(true);
       });
@@ -35,7 +36,9 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
   if (loaded && nodes.length === 0) {
     return (
       <p className="text-muted-foreground p-6 text-sm">
-        No lineage available (this finding is not linked to an exploration node, or its parent task has been deleted).
+        {t(
+          "No lineage to display (this vulnerability is not linked to an exploration node, or its task has been deleted).",
+        )}
       </p>
     );
   }
@@ -45,7 +48,7 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
       nodes={nodes}
       edges={edges}
       className="h-[68vh]"
-      emptyHint={loaded ? "No lineage" : "Loading…"}
+      emptyHint={loaded ? t("No lineage") : t("Loading…")}
     />
   );
 }

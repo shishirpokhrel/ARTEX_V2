@@ -13,7 +13,7 @@ const (
 	MaxTaskAssetMutationCount = 100
 	MaxTaskAssetSummaryRunes  = 500
 	defaultTaskAssetSource    = "system"
-	manualTaskScopeSummary    = "Manually added by user on the test assets page"
+	manualTaskScopeSummary    = "manually added on the test assets page"
 )
 
 var (
@@ -145,7 +145,7 @@ func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) 
 	for index, input := range inputs {
 		rule, err := ParseScopeInput(input)
 		if err != nil {
-			return mutation, fmt.Errorf("%w: scope entry #%d is invalid: %v", ErrTaskAssetInvalid, index+1, err)
+			return mutation, fmt.Errorf("%w: scope entry %d is invalid: %v", ErrTaskAssetInvalid, index+1, err)
 		}
 		parsed = append(parsed, rule)
 	}
@@ -175,6 +175,11 @@ func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) 
 			TaskID: taskID,
 			Source: "manual",
 			Reason: manualTaskScopeSummary,
+			// This is the operator's "Add test assets" path, so its rows are
+			// operator-approved: the egress-scope builder only takes scope with
+			// approved_by_operator=true, and the approved upsert also promotes a
+			// row an agent/auto path left unapproved (#1392).
+			ApprovedByOperator: true,
 		}
 		var assetID int64
 		switch rule.Kind {
@@ -394,7 +399,7 @@ SELECT intent.id, asset.id, asset.type,
          ELSE '#' || asset.id::text
        END,
        COALESCE(link.source,'anchor'),
-       COALESCE(NULLIF(link.source_summary,''), 'Intent anchored this asset on the blackboard'),
+       COALESCE(NULLIF(link.source_summary,''), 'intent anchored this asset on the blackboard'),
        link.source_node_id, context.task_id, context.inherited
 FROM context
 JOIN exploration_nodes intent ON intent.exploration_id=context.exploration_id AND intent.kind='intent'

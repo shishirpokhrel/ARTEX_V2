@@ -4,14 +4,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"strings"
 	"unicode/utf8"
 )
 
 // =====================================================================
-// Company Entity Layer
+// Company entity layer
 // =====================================================================
 
 // Company is a row in the companies table.
@@ -52,10 +52,10 @@ var (
 )
 
 const (
-	// Do not cap the number of company scope rules: scopes entered IP-by-IP or
-	// domain-by-domain can easily reach thousands of entries, and capping would
-	// only force users to split them across multiple companies. Request body size
-	// (maxCompanyMutationBodyBytes on the server side) still acts as a safeguard.
+	// Company scope is not capped by rule count: scopes entered one IP / domain at
+	// a time easily run into the thousands, and a cap would just force users to
+	// split them across multiple companies. The request body size
+	// (server-side maxCompanyMutationBodyBytes) remains the backstop.
 	//
 	// Raw and normalized textual scope payloads are bounded by Unicode rune
 	// count so multi-byte input is treated consistently by the API and DB layer.
@@ -71,12 +71,12 @@ func (e *CompanyScopeValidationError) Error() string { return e.Message }
 
 // ValidateCompanyScopeInputBounds applies request-wide limits before parsing.
 // Store methods call it again so non-HTTP callers cannot bypass the limits.
-// Only constrains the length of individual rules, not the rule count.
+// Only the length of a single rule is constrained; the number of rules is not.
 func ValidateCompanyScopeInputBounds(inputs []ScopeInput) error {
 	for i, input := range inputs {
 		if utf8.RuneCountInString(input.Value) > MaxCompanyScopeRawRunes {
 			return &CompanyScopeValidationError{Message: fmt.Sprintf(
-				"company scope rule #%d raw value is too long: max %d characters", i+1, MaxCompanyScopeRawRunes,
+				"company scope rule #%d raw value is too long: at most %d characters", i+1, MaxCompanyScopeRawRunes,
 			)}
 		}
 	}
@@ -120,7 +120,8 @@ RETURNING id, (xmax = 0)`, name, nkey, logoVal).Scan(&id, &created)
 // The company, its valid initial scope rules, and derived asset attribution are
 // committed atomically. Invalid inputs retain the legacy partial-validation
 // contract and are reported without preventing valid rules from being stored.
-func (s *CompanyStore) CreateCompanyWithScope(name, logo string, inputs []ScopeInput, reason string) (
+// approved records whether an operator entered the rules (see insertScopeRulesTx).
+func (s *CompanyStore) CreateCompanyWithScope(name, logo string, inputs []ScopeInput, reason string, approved bool) (
 	id int64, added, skipped, invalid int, validationErrors []string, err error,
 ) {
 	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
@@ -155,7 +156,7 @@ RETURNING id`, name, nkey, logoVal).Scan(&id); err != nil {
 		return 0, 0, 0, invalid, validationErrors, err
 	}
 
-	added, skipped, needsAttribution, err := insertScopeRulesTx(tx, id, rules, reason)
+	added, skipped, needsAttribution, err := insertScopeRulesTx(tx, id, rules, reason, approved)
 	if err != nil {
 		return 0, 0, 0, invalid, validationErrors, err
 	}
@@ -320,18 +321,18 @@ ORDER BY id`, companyID)
 
 // AddScope parses and inserts scope lines for a company, then reattributes assets.
 // Returns counts of added, skipped, and invalid lines.
-func (s *CompanyStore) AddScope(companyID int64, lines []string, reason string) (added, skipped, invalid int, errors []string) {
+func (s *CompanyStore) AddScope(companyID int64, lines []string, reason string, approved bool) (added, skipped, invalid int, errors []string) {
 	inputs := make([]ScopeInput, 0, len(lines))
 	for _, line := range lines {
 		inputs = append(inputs, ScopeInput{Value: line})
 	}
-	return s.AddScopeInputs(companyID, inputs, reason)
+	return s.AddScopeInputs(companyID, inputs, reason, approved)
 }
 
 // AddScopeInputs inserts structured scope rules. Empty kinds use the automatic
 // CIDR/IP/ICP/domain/keyword classification used by AddScope.
-func (s *CompanyStore) AddScopeInputs(companyID int64, inputs []ScopeInput, reason string) (added, skipped, invalid int, errors []string) {
-	added, skipped, invalid, validationErrors, err := s.AddScopeInputsChecked(companyID, inputs, reason)
+func (s *CompanyStore) AddScopeInputs(companyID int64, inputs []ScopeInput, reason string, approved bool) (added, skipped, invalid int, errors []string) {
+	added, skipped, invalid, validationErrors, err := s.AddScopeInputsChecked(companyID, inputs, reason, approved)
 	if err != nil {
 		validationErrors = append(validationErrors, err.Error())
 	}
@@ -339,8 +340,9 @@ func (s *CompanyStore) AddScopeInputs(companyID int64, inputs []ScopeInput, reas
 }
 
 // AddScopeInputsChecked inserts structured scope rules while keeping input
-// validation separate from storage and transaction errors.
-func (s *CompanyStore) AddScopeInputsChecked(companyID int64, inputs []ScopeInput, reason string) (
+// validation separate from storage and transaction errors. approved records
+// whether an operator entered the rules (see insertScopeRulesTx).
+func (s *CompanyStore) AddScopeInputsChecked(companyID int64, inputs []ScopeInput, reason string, approved bool) (
 	added, skipped, invalid int, validationErrors []string, err error,
 ) {
 	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
@@ -367,7 +369,7 @@ func (s *CompanyStore) AddScopeInputsChecked(companyID int64, inputs []ScopeInpu
 		}
 		return 0, 0, invalid, errors, nil
 	}
-	added, skipped, needsAttribution, err := insertScopeRulesTx(tx, companyID, rules, reason)
+	added, skipped, needsAttribution, err := insertScopeRulesTx(tx, companyID, rules, reason, approved)
 	if err != nil {
 		return 0, 0, invalid, errors, err
 	}
@@ -402,12 +404,12 @@ func validateParsedScopeBounds(rules []ParsedScope) error {
 	for i, rule := range rules {
 		if utf8.RuneCountInString(rule.Raw) > MaxCompanyScopeRawRunes {
 			return &CompanyScopeValidationError{Message: fmt.Sprintf(
-				"company scope rule #%d raw value is too long: max %d characters", i+1, MaxCompanyScopeRawRunes,
+				"company scope rule #%d raw value is too long: at most %d characters", i+1, MaxCompanyScopeRawRunes,
 			)}
 		}
 		if utf8.RuneCountInString(rule.Value) > MaxCompanyScopeValueRunes {
 			return &CompanyScopeValidationError{Message: fmt.Sprintf(
-				"company scope rule #%d normalized value is too long: max %d characters", i+1, MaxCompanyScopeValueRunes,
+				"company scope rule #%d normalized value is too long: at most %d characters", i+1, MaxCompanyScopeValueRunes,
 			)}
 		}
 	}
@@ -425,16 +427,20 @@ func ensureCompanyExistsTx(tx *sql.Tx, companyID int64) error {
 	return nil
 }
 
-func lockCompanyScopeMutation(tx *sql.Tx) error {
+func lockCompanyScopeMutation(tx scopeQuerier) error {
 	_, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, companyScopeMutationLock)
 	return err
 }
 
-func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason string) (
+// insertScopeRulesTx stores rules with approved_by_operator=approved. Pass true
+// only from an operator path: approved domain and IP/CIDR rules are what a later
+// operator company approval copies into task_scope_egress. Agent and sync writes
+// pass false, so they keep attributing assets but never widen sandbox egress.
+func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason string, approved bool) (
 	added, skipped int, needsAttribution bool, err error,
 ) {
 	for _, rule := range rules {
-		inserted, insertErr := insertScopeRuleTx(tx, companyID, rule, reason)
+		inserted, insertErr := insertScopeRuleTx(tx, companyID, rule, reason, approved)
 		if insertErr != nil {
 			return 0, 0, false, insertErr
 		}
@@ -449,28 +455,34 @@ func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason
 }
 
 // insertScopeRuleTx inserts a scope rule. inserted=false means a duplicate was
-// ignored by ON CONFLICT, not an error.
-func insertScopeRuleTx(tx *sql.Tx, companyID int64, rule ParsedScope, reason string) (inserted bool, err error) {
+// ignored by ON CONFLICT, not an error. An operator write of a rule an agent
+// already stored approves the existing row and counts as inserted; an agent
+// write never clears an operator approval.
+func insertScopeRuleTx(tx *sql.Tx, companyID int64, rule ParsedScope, reason string, approved bool) (inserted bool, err error) {
+	onConflict := "DO NOTHING"
+	if approved {
+		onConflict = "DO UPDATE SET approved_by_operator = TRUE WHERE NOT company_scope.approved_by_operator"
+	}
 	var res interface{ RowsAffected() (int64, error) }
 	switch rule.Kind {
 	case "domain":
 		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, domain, raw, reason)
-VALUES ($1, 'domain', $2, $3, $4)
-ON CONFLICT ON CONSTRAINT uq_sv2_domain DO NOTHING`,
-			companyID, rule.Domain, rule.Raw, reason)
+INSERT INTO company_scope(company_id, kind, domain, raw, reason, approved_by_operator)
+VALUES ($1, 'domain', $2, $3, $4, $5)
+ON CONFLICT ON CONSTRAINT uq_sv2_domain `+onConflict,
+			companyID, rule.Domain, rule.Raw, reason, approved)
 	case "ip", "cidr":
 		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, net, raw, reason)
-VALUES ($1, $2, $3::cidr, $4, $5)
-ON CONFLICT ON CONSTRAINT uq_sv2_net DO NOTHING`,
-			companyID, rule.Kind, rule.Net, rule.Raw, reason)
+INSERT INTO company_scope(company_id, kind, net, raw, reason, approved_by_operator)
+VALUES ($1, $2, $3::cidr, $4, $5, $6)
+ON CONFLICT ON CONSTRAINT uq_sv2_net `+onConflict,
+			companyID, rule.Kind, rule.Net, rule.Raw, reason, approved)
 	case "icp", "keyword":
 		res, err = tx.Exec(`
-INSERT INTO company_scope(company_id, kind, value, raw, reason)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING`,
-			companyID, rule.Kind, rule.Value, rule.Raw, reason)
+INSERT INTO company_scope(company_id, kind, value, raw, reason, approved_by_operator)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') `+onConflict,
+			companyID, rule.Kind, rule.Value, rule.Raw, reason, approved)
 	default:
 		return false, fmt.Errorf("unsupported company scope kind %q", rule.Kind)
 	}
@@ -506,12 +518,32 @@ func (s *CompanyStore) RecomputeAttribution() error {
 // aborting the statement, so without this they would silently never receive a
 // network-based company. Callers surface the warning and it is always logged.
 func recomputeAttributionTx(tx *sql.Tx) (string, error) {
-	// Only derived rows are cleared. Historical rows migrated without provenance
+	// Only derived rows are cleared, and only when their current company no
+	// longer owns them by scope. Historical rows migrated without provenance
 	// are marked explicit by schema.sql, which is the non-destructive default.
+	// Preserving a still-matching owner keeps a task-scoped assignment stable
+	// when two companies declare overlapping scope rules (for example a fresh
+	// company reusing an IP from an earlier run): the deterministic tie-break
+	// below only fills rows that have no valid owner.
 	if _, err := tx.Exec(`
-UPDATE assets
+UPDATE assets a
 SET company_id = NULL, company_source = 'scope'
-WHERE company_source = 'scope'`); err != nil {
+WHERE a.company_source = 'scope'
+  AND (a.company_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM company_scope cs
+      WHERE cs.company_id = a.company_id AND cs.approved_by_operator
+        AND (
+          (cs.kind = 'domain' AND a.type IN ('root_domain','subdomain','service','endpoint')
+             AND a.root_domain IS NOT NULL AND a.root_domain = cs.domain)
+       OR (cs.kind IN ('ip','cidr') AND a.type IN ('ip','subdomain','service','endpoint')
+             AND a.ip IS NOT NULL AND cs.net >>= try_inet(a.ip))
+       OR (cs.kind = 'icp' AND (COALESCE(a.icp,'') <> '' OR COALESCE(a.app_icp,'') <> '')
+             AND (
+               lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = cs.value
+               OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = cs.value
+             ))
+        )
+  ))`); err != nil {
 		return "", err
 	}
 
@@ -520,7 +552,7 @@ WHERE company_source = 'scope'`); err != nil {
 WITH matched AS (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
-    JOIN company_scope cs ON cs.kind = 'domain' AND a.root_domain = cs.domain
+    JOIN company_scope cs ON cs.approved_by_operator AND cs.kind = 'domain' AND a.root_domain = cs.domain
     WHERE a.company_id IS NULL
       AND a.type IN ('root_domain','subdomain','service','endpoint')
       AND a.root_domain IS NOT NULL
@@ -538,7 +570,7 @@ WHERE a.id = matched.asset_id`); err != nil {
 WITH matched AS (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
-    JOIN company_scope cs ON cs.kind IN ('ip','cidr') AND cs.net >>= try_inet(a.ip)
+    JOIN company_scope cs ON cs.approved_by_operator AND cs.kind IN ('ip','cidr') AND cs.net >>= try_inet(a.ip)
     WHERE a.company_id IS NULL
       AND a.type IN ('ip','subdomain','service','endpoint')
       AND a.ip IS NOT NULL
@@ -556,7 +588,7 @@ WHERE a.id = matched.asset_id`); err != nil {
 WITH matched AS (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
-    JOIN company_scope cs ON cs.kind = 'icp'
+    JOIN company_scope cs ON cs.approved_by_operator AND cs.kind = 'icp'
       AND (
         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = cs.value
         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = cs.value
@@ -583,7 +615,7 @@ const malformedIPAssetsSampled = 5
 // per-request response (company deletion, scopesentry sync, agent asset writes).
 func logAttributionWarning(warning string) {
 	if warning != "" {
-		log.Printf("[assets] %s", warning)
+		slog.Warn("[assets] " + warning)
 	}
 }
 
@@ -633,28 +665,34 @@ LIMIT $1`, malformedIPAssetsSampled)
 	if total == 0 {
 		return "", nil
 	}
+	return malformedIPAssetWarningText(total, samples), nil
+}
+
+// malformedIPAssetWarningText words the warning for total offending assets, of
+// which only samples are named; the ones left out are counted in the suffix.
+func malformedIPAssetWarningText(total int, samples []string) string {
 	warning := fmt.Sprintf(
-		"%d assets have an invalid ip value and were skipped during IP/CIDR scope matching (they will not be attributed to a company by network rules): %s",
+		"%d assets have an ip field that is not a valid IP; skipped for IP/CIDR scope matching (these assets will not be attributed to a company by subnet rules): %s",
 		total, strings.Join(samples, ", "),
 	)
 	if total > len(samples) {
-		warning += fmt.Sprintf(" (and %d total)", total)
+		warning += fmt.Sprintf(" and %d more", total-len(samples))
 	}
-	return warning, nil
+	return warning
 }
 
 // UpdateScope replaces all scope rules for a company and reattributes.
-func (s *CompanyStore) UpdateScope(companyID int64, lines []string, reason string) (added, invalid int, errs []string) {
+func (s *CompanyStore) UpdateScope(companyID int64, lines []string, reason string, approved bool) (added, invalid int, errs []string) {
 	inputs := make([]ScopeInput, 0, len(lines))
 	for _, line := range lines {
 		inputs = append(inputs, ScopeInput{Value: line})
 	}
-	return s.UpdateScopeInputs(companyID, inputs, reason)
+	return s.UpdateScopeInputs(companyID, inputs, reason, approved)
 }
 
 // UpdateScopeInputs replaces all rules with a structured set.
-func (s *CompanyStore) UpdateScopeInputs(companyID int64, inputs []ScopeInput, reason string) (added, invalid int, errs []string) {
-	added, invalid, validationErrors, err := s.UpdateScopeInputsChecked(companyID, inputs, reason)
+func (s *CompanyStore) UpdateScopeInputs(companyID int64, inputs []ScopeInput, reason string, approved bool) (added, invalid int, errs []string) {
+	added, invalid, validationErrors, err := s.UpdateScopeInputsChecked(companyID, inputs, reason, approved)
 	if err != nil {
 		validationErrors = append(validationErrors, err.Error())
 	}
@@ -662,8 +700,9 @@ func (s *CompanyStore) UpdateScopeInputs(companyID int64, inputs []ScopeInput, r
 }
 
 // UpdateScopeInputsChecked replaces all rules while separating validation
-// feedback from storage and transaction failures.
-func (s *CompanyStore) UpdateScopeInputsChecked(companyID int64, inputs []ScopeInput, reason string) (
+// feedback from storage and transaction failures. approved records whether an
+// operator entered the rules (see insertScopeRulesTx).
+func (s *CompanyStore) UpdateScopeInputsChecked(companyID int64, inputs []ScopeInput, reason string, approved bool) (
 	added, invalid int, validationErrors []string, err error,
 ) {
 	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
@@ -672,7 +711,7 @@ func (s *CompanyStore) UpdateScopeInputsChecked(companyID int64, inputs []ScopeI
 	rules, invalid, errs := parseScopeInputs(inputs)
 	if invalid > 0 {
 		return 0, invalid, errs, &CompanyScopeValidationError{Message: fmt.Sprintf(
-			"company scope contains %d invalid rules; existing scope was not overwritten", invalid,
+			"company scope contains %d invalid rules; the existing scope was not overwritten", invalid,
 		)}
 	}
 	if err := validateParsedScopeBounds(rules); err != nil {
@@ -692,7 +731,7 @@ func (s *CompanyStore) UpdateScopeInputsChecked(companyID int64, inputs []ScopeI
 	if _, err := tx.Exec(`DELETE FROM company_scope WHERE company_id = $1`, companyID); err != nil {
 		return 0, invalid, errs, err
 	}
-	added, _, _, err = insertScopeRulesTx(tx, companyID, rules, reason)
+	added, _, _, err = insertScopeRulesTx(tx, companyID, rules, reason, approved)
 	if err != nil {
 		return 0, invalid, errs, err
 	}
@@ -725,12 +764,59 @@ type companyScopeQueryer interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
+// resolveCompanyForTaskWithICP resolves insert-time ownership for an asset
+// written on behalf of taskID. When the task is explicitly associated with one
+// or more approved companies whose scope matches the asset, one of those
+// companies wins over the global tie-break (lowest company id): this lets a
+// task created with a fresh company claim its own seed and writes even when its
+// IP:port was used by a company from an earlier run. Returns (nil, nil) when
+// no task-scoped company matches; callers then fall back to the global lookup.
+func resolveCompanyForTaskWithICP(q companyScopeQueryer, taskID int64, rootDomain, ipStr, icp string) (*int64, error) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	ip := ""
+	if ipStr != "" && net.ParseIP(ipStr) != nil {
+		ip = ipStr
+	}
+	icpNorm := NormalizeICP(icp)
+	if rootDomain == "" && ip == "" && icpNorm == "" {
+		return nil, nil
+	}
+	var cid int64
+	err := q.QueryRow(`
+SELECT cs.company_id
+FROM task_scope ts
+JOIN company_scope cs ON cs.company_id = ts.company_id AND cs.approved_by_operator
+WHERE ts.task_id = $1
+  AND ts.kind = 'company'
+  AND ts.company_id IS NOT NULL
+  AND ts.approved_by_operator = true
+  AND (
+       ($2 <> '' AND cs.kind = 'domain' AND cs.domain = $2)
+    OR ($3 <> '' AND cs.kind IN ('ip','cidr') AND cs.net >>= try_inet($3))
+    OR ($4 <> '' AND cs.kind = 'icp' AND cs.value = $4)
+  )
+ORDER BY
+  CASE WHEN $3 <> '' AND cs.kind IN ('ip','cidr') THEN masklen(cs.net) ELSE 0 END DESC,
+  CASE WHEN $2 <> '' AND cs.kind = 'domain' THEN length(cs.domain) ELSE 0 END DESC,
+  cs.company_id
+LIMIT 1`, taskID, rootDomain, ip, icpNorm).Scan(&cid)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &cid, nil
+}
+
 func resolveCompanyWithICP(q companyScopeQueryer, rootDomain, ipStr, icp string) (*int64, error) {
 	if rootDomain != "" {
 		var cid int64
 		err := q.QueryRow(`
 SELECT company_id FROM company_scope
-WHERE kind = 'domain'
+WHERE approved_by_operator AND kind = 'domain'
   AND domain = $1
 ORDER BY length(domain) DESC, company_id
 LIMIT 1`, rootDomain).Scan(&cid)
@@ -746,7 +832,7 @@ LIMIT 1`, rootDomain).Scan(&cid)
 			var cid int64
 			err := q.QueryRow(`
 SELECT company_id FROM company_scope
-WHERE kind IN ('ip','cidr')
+WHERE approved_by_operator AND kind IN ('ip','cidr')
   AND net >>= $1::inet
 ORDER BY masklen(net) DESC, company_id
 LIMIT 1`, ipStr).Scan(&cid)
@@ -762,7 +848,7 @@ LIMIT 1`, ipStr).Scan(&cid)
 		var cid int64
 		err := q.QueryRow(`
 SELECT company_id FROM company_scope
-WHERE kind = 'icp' AND value = $1
+WHERE approved_by_operator AND kind = 'icp' AND value = $1
 ORDER BY company_id
 LIMIT 1`, normalized).Scan(&cid)
 		if err == nil {

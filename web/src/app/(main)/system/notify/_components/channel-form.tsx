@@ -1,5 +1,7 @@
 "use client";
 
+import { type ComponentProps, useState } from "react";
+
 import { CheckIcon } from "lucide-react";
 
 import { Input } from "@/components/ui/input";
@@ -7,34 +9,56 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { t } from "@/i18n";
 import type { NotificationFilter } from "@/lib/types";
 
-// asText / inputType are local value-mapping helpers tightly coupled to control rendering, kept outside channel-fields.
+// asText / inputType are value helpers local to this file (tightly coupled to control rendering); they do not belong in channel-fields.
 import { type FieldDef, type FieldKind, SEVERITY_OPTIONS } from "./channel-fields";
 
-// asText converts an arbitrary config value into a string suitable for an input field.
-// config comes from JSON, so values may be string / number / boolean / array / null;
-// this only cares about whether it can fit in a text box, while buildConfig handles serialization.
+// asText renders any config value as a string an input can use.
+// config comes from JSON; values may be string / number / boolean / array / null.
+// All it cares about is "can it go into a text box" — actual serialization is buildConfig's job.
 function asText(v: unknown): string {
   if (typeof v === "string") return v;
   if (v === null || v === undefined) return "";
   return String(v);
 }
 
-// inputType maps a field kind to the input element's type attribute.
+// inputType maps a field kind to the input's type attribute.
 function inputType(kind: FieldKind): "text" | "password" | "number" {
   if (kind === "password") return "password";
   if (kind === "number") return "number";
   return "text";
 }
 
-// ConfigField renders the appropriate control according to the field definition.
+type ChannelSelectProps = Pick<ComponentProps<typeof Select>, "children" | "disabled" | "value" | "onValueChange"> & {
+  id: string;
+  label: string;
+};
+
+// A label forwards a click without a pointerdown. After a mouse selection Radix
+// only focuses the trigger on that click, so open the list explicitly as well.
+export function ChannelSelect({ id, label, children, ...props }: ChannelSelectProps) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Label htmlFor={id}>{label}</Label>
+      <Select {...props} open={open} onOpenChange={setOpen}>
+        <SelectTrigger id={id} onClick={() => setOpen(true)}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>{children}</SelectContent>
+      </Select>
+    </>
+  );
+}
+
+// ConfigField renders the control matching a field definition.
 //
-// Masked field handling is the one subtlety here: the input **does not display**
-// the masked value itself, only a "Saved" hint line. This keeps a single rule in
-// the UI—text in the box is user-entered, and an empty box means empty. Putting
-// "__masked__:…abc123" into the input would make users think it is placeholder
-// text to delete, increasing the risk of accidentally clearing credentials.
+// Masked fields are the one subtlety here: the input **does not show** the masked value itself, only a
+// "Saved" line. That leaves one rule on screen — text in the box means the user typed it,
+// an empty box means an empty value. Putting "__masked__:…abc123" into the input would look like placeholder
+// text to delete, making accidental credential wipes more likely.
 export function ConfigField({
   def,
   value,
@@ -48,7 +72,7 @@ export function ConfigField({
 }) {
   const id = `n-cfg-${def.key}`;
   const raw = asText(value);
-  // Masked value echoed by the backend: shaped like "__masked__:…abc123", with a recognizable tail from the original value.
+  // Backend-echoed masked value: shaped like "__masked__:…abc123", with a recognizable tail of the original value.
   const masked = isSecret && raw.startsWith("__masked__");
   const maskedTail = masked ? (raw.split("…")[1] ?? "") : "";
 
@@ -65,25 +89,19 @@ export function ConfigField({
   if (def.kind === "select") {
     return (
       <div className="grid gap-2">
-        <Label>{def.label}</Label>
-        <Select value={raw || def.options?.[0]?.value} onValueChange={onChange}>
-          <SelectTrigger>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {(def.options ?? []).map((o) => (
-              <SelectItem key={o.value} value={o.value}>
-                {o.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <ChannelSelect id={id} label={def.label} value={raw || def.options?.[0]?.value} onValueChange={onChange}>
+          {(def.options ?? []).map((o) => (
+            <SelectItem key={o.value} value={o.value}>
+              {o.label}
+            </SelectItem>
+          ))}
+        </ChannelSelect>
       </div>
     );
   }
 
-  // Dispatch control by field kind. Use an if-chain instead of nested ternaries
-  // because four control types are handled here, and three-deep ternaries hurt readability.
+  // Controls dispatch on field kind. An if chain rather than nested ternaries, because four controls need distinguishing
+  // and a three-deep ternary already forces the reader to stop and count brackets.
   function control() {
     if (def.kind === "textarea" || def.kind === "kv") {
       return (
@@ -121,7 +139,9 @@ export function ConfigField({
   const hint = masked ? (
     <p className="text-muted-foreground flex items-center gap-1 text-xs">
       <CheckIcon className="size-3" />
-      Saved{maskedTail ? ` (ending in ${maskedTail})` : ""} · Enter a new value to overwrite, or leave blank to keep/clear
+      {maskedTail
+        ? t("Saved (tail {tail}) · enter a new value to overwrite, clear to remove it", { tail: maskedTail })
+        : t("Saved · enter a new value to overwrite, clear to remove it")}
     </p>
   ) : (
     def.help && <p className="text-muted-foreground text-xs">{def.help}</p>
@@ -136,19 +156,21 @@ export function ConfigField({
   );
 }
 
-// FilterSummary summarizes filter criteria into one line so cards show what a channel sends without expanding.
+// FilterSummary condenses the filter into one line so the card shows what a channel pushes without expanding it.
 export function FilterSummary({ filter }: { filter: NotificationFilter }) {
   const parts: string[] = [];
   if (filter.min_severity) {
     parts.push(SEVERITY_OPTIONS.find((o) => o.value === filter.min_severity)?.label ?? filter.min_severity);
   }
-  if (filter.vulnclass_include?.length) parts.push(`Include ${filter.vulnclass_include.length} keyword(s)`);
-  if (filter.vulnclass_exclude?.length) parts.push(`Exclude ${filter.vulnclass_exclude.length} keyword(s)`);
-  if (filter.task_ids?.length) parts.push(`${filter.task_ids.length} task(s)`);
-  if (filter.asset_ids?.length) parts.push(`${filter.asset_ids.length} asset(s)`);
-  if (filter.on_status_change) parts.push("Includes status changes");
+  if (filter.vulnclass_include?.length)
+    parts.push(t("{count} type keywords", { count: filter.vulnclass_include.length }));
+  if (filter.vulnclass_exclude?.length)
+    parts.push(t("excludes {count} keywords", { count: filter.vulnclass_exclude.length }));
+  if (filter.task_ids?.length) parts.push(t("{count} tasks", { count: filter.task_ids.length }));
+  if (filter.asset_ids?.length) parts.push(t("{count} assets", { count: filter.asset_ids.length }));
+  if (filter.on_status_change) parts.push(t("includes status changes"));
   if (parts.length === 0) {
-    return <p className="text-muted-foreground text-sm">All vulnerabilities</p>;
+    return <p className="text-muted-foreground text-sm">{t("All vulnerabilities")}</p>;
   }
   return <p className="text-muted-foreground text-sm">{parts.join(" · ")}</p>;
 }

@@ -15,32 +15,63 @@ import (
 
 // Asset sync (ScopeSentry data source).
 //
-// ScopeSentry is an ASM asset discovery platform. Via its MCP interface, we pull
-// subdomains, web apps, services, and other assets by [project] or [task] dimension
-// and map them into ARTEX's company + asset model. The data source itself is an HTTP-
-// transport MCP server row named "ScopeSentry" (url + X-API-Key header stored in mcp_servers).
+// ScopeSentry is an ASM asset-mapping platform; through its MCP interface we pull
+// subdomains, web applications, services and other assets along two dimensions — project
+// and task — and map them onto ARTEX's company + asset model. The data source itself is an http-transport MCP row named "ScopeSentry" (url + X-API-Key header stored in mcp_servers).
 //
-// Unlike the agent tool layer, this uses mcphttp.Client.Call directly to fetch raw JSON
-// without triggering AskUser permission prompts (background batch sync).
+// Unlike the agent tool layer, this uses mcphttp.Client.Call to call MCP tools directly
+// and take the raw JSON, without triggering the AskUser permission popup (background batch sync).
 
 const (
 	scopeSentryMCPName = "ScopeSentry"
-	syncMaxPerType     = 5000 // safety cap per target per asset type
+	syncMaxPerType     = 5000 // per-target per-type ingestion guard cap
 	syncDefaultPage    = 100
 )
 
-// findMCPByName returns the MCP server row with the given name, or nil.
+// findMCPByName returns the best matching MCP server row for name (case-insensitive),
+// preferring configured/enabled rows over an empty seeded placeholder, or nil.
 func (s *Server) findMCPByName(name string) (*db.MCPServer, error) {
 	all, err := s.m.pg.ListMCP()
 	if err != nil {
 		return nil, err
 	}
+	return selectMCPByName(all, name), nil
+}
+
+// selectMCPByName picks the best case-insensitive match for name from all.
+// When both a seeded empty placeholder ("ScopeSentry") and a user-created
+// variant ("scopesentry") exist, a configured and enabled row wins; ties break
+// in favor of an exact name match.
+func selectMCPByName(all []*db.MCPServer, name string) *db.MCPServer {
+	target := strings.TrimSpace(name)
+	if target == "" {
+		return nil
+	}
+	var best *db.MCPServer
+	bestRank := -1
 	for _, m := range all {
-		if m.Name == name {
-			return m, nil
+		if m == nil || !strings.EqualFold(strings.TrimSpace(m.Name), target) {
+			continue
+		}
+		configured := strings.TrimSpace(m.URL) != "" && envHasValue(m.Env)
+		rank := 0
+		switch {
+		case configured && m.Enabled:
+			rank = 6
+		case configured:
+			rank = 4
+		case strings.TrimSpace(m.URL) != "":
+			rank = 2
+		}
+		if m.Name == target {
+			rank++
+		}
+		if rank > bestRank {
+			best = m
+			bestRank = rank
 		}
 	}
-	return nil, nil
+	return best
 }
 
 // scopeSentryClient dials the configured ScopeSentry MCP (http transport). The env
@@ -51,12 +82,12 @@ func (s *Server) scopeSentryClient(ctx context.Context) (*mcphttp.Client, error)
 		return nil, err
 	}
 	if m == nil {
-		return nil, fmt.Errorf("data source %s does not exist, please create it first", scopeSentryMCPName)
+		return nil, fmt.Errorf("data source %s does not exist; create it first", scopeSentryMCPName)
 	}
 	if m.URL == "" {
-		return nil, fmt.Errorf("data source %s has no URL configured, please configure it first", scopeSentryMCPName)
+		return nil, fmt.Errorf("data source %s has no URL configured; configure it first", scopeSentryMCPName)
 	}
-	return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+	return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, m.TimeoutSeconds)
 }
 
 // envHasValue reports whether the env/header map has any non-empty value
@@ -103,7 +134,7 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
 	if configured && m.Enabled {
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
-		if cl, cerr := mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure); cerr == nil {
+		if cl, cerr := mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, m.TimeoutSeconds); cerr == nil {
 			if _, terr := cl.Tools(ctx); terr == nil {
 				resp["reachable"] = true
 			}
@@ -125,7 +156,7 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		URL    string `json:"url"`
 		APIKey string `json:"api_key"`
 	}
-	_ = decode(r, &body) // empty body = just create the placeholder
+	_ = decode(w, r, &body) // empty body = just create the placeholder
 	body.URL = strings.TrimSpace(body.URL)
 	body.APIKey = strings.TrimSpace(body.APIKey)
 
@@ -195,7 +226,7 @@ func (s *Server) syncSSProjects(w http.ResponseWriter, r *http.Request) {
 		Tag    map[string]int             `json:"tag"`
 	}
 	if err := json.Unmarshal([]byte(text), &env); err != nil {
-		writeErr(w, 502, "failed to parse project list: "+err.Error())
+		writeErr(w, 502, "failed to parse the project list: "+err.Error())
 		return
 	}
 	projects := json.RawMessage("[]")
@@ -236,7 +267,7 @@ func (s *Server) syncSSTasks(w http.ResponseWriter, r *http.Request) {
 		List json.RawMessage `json:"list"`
 	}
 	if err := json.Unmarshal([]byte(text), &env); err != nil {
-		writeErr(w, 502, "failed to parse task list: "+err.Error())
+		writeErr(w, 502, "failed to parse the task list: "+err.Error())
 		return
 	}
 	tasks := env.List
@@ -267,7 +298,7 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req ssSyncReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
@@ -309,7 +340,7 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 			if req.CreateCompany {
 				name, roots, perr := s.ssProjectMeta(ctx, cl, target)
 				if perr != nil {
-					warnings = append(warnings, fmt.Sprintf("failed to fetch details for project %s: %v", target, perr))
+					warnings = append(warnings, fmt.Sprintf("failed to fetch details of project %s: %v", target, perr))
 				} else if name != "" {
 					cid, cerr := cs.UpsertByName(name)
 					if cerr != nil {
@@ -318,7 +349,9 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 						companies = append(companies, name)
 						madeCompany = true
 						if len(roots) > 0 {
-							cs.AddScope(cid, roots, "scopesentry:"+name)
+							// Imported from ScopeSentry, not entered by the operator:
+							// attributes assets but grants no sandbox egress.
+							cs.AddScope(cid, roots, "scopesentry:"+name, false)
 						}
 					}
 				}
@@ -335,11 +368,11 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 			}
 			items, truncated, ferr := s.ssPageAll(ctx, cl, ssType, filter, pageSize)
 			if ferr != nil {
-				errs = append(errs, fmt.Sprintf("failed to fetch %s(%s): %v", at, target, ferr))
+				errs = append(errs, fmt.Sprintf("%s(%s) fetch failed: %v", at, target, ferr))
 				continue
 			}
 			if truncated {
-				warnings = append(warnings, fmt.Sprintf("%s(%s) reached limit of %d items and was truncated", at, target, syncMaxPerType))
+				warnings = append(warnings, fmt.Sprintf("%s(%s) hit the %d-entry cap, truncated", at, target, syncMaxPerType))
 			}
 			for _, raw := range items {
 				if e := s.ssIngest(as, at, raw, synced); e != "" {
@@ -377,7 +410,7 @@ func (s *Server) ssProjectMeta(ctx context.Context, cl *mcphttp.Client, projectI
 	if err := json.Unmarshal([]byte(text), &p); err != nil {
 		return "", nil, err
 	}
-	for _, line := range strings.Split(p.Target, "\n") {
+	for line := range strings.SplitSeq(p.Target, "\n") {
 		if t := strings.TrimSpace(line); t != "" {
 			roots = append(roots, t)
 		}
@@ -432,7 +465,7 @@ func (s *Server) ssIngest(as *db.AssetStore, assetType string, raw json.RawMessa
 			IP    []string `json:"ip"`
 		}
 		if err := json.Unmarshal(raw, &it); err != nil {
-			return "failed to parse subdomain: " + err.Error()
+			return "subdomain parse failed: " + err.Error()
 		}
 		if it.Host == "" {
 			return ""
@@ -456,7 +489,7 @@ func (s *Server) ssIngest(as *db.AssetStore, assetType string, raw json.RawMessa
 			ICP         string `json:"icp"`
 		}
 		if err := json.Unmarshal(raw, &it); err != nil {
-			return "failed to parse app: " + err.Error()
+			return "app parse failed: " + err.Error()
 		}
 		if it.Name == "" {
 			return ""
@@ -478,7 +511,7 @@ func (s *Server) ssIngest(as *db.AssetStore, assetType string, raw json.RawMessa
 			Icon     string   `json:"icon"`
 		}
 		if err := json.Unmarshal(raw, &it); err != nil {
-			return "failed to parse service: " + err.Error()
+			return "service parse failed: " + err.Error()
 		}
 		if it.Service == "http" || it.URL != "" {
 			if it.URL == "" {

@@ -1,16 +1,17 @@
 package notify
 
-// Snapshot defines the schema of the notification_events.snapshot JSONB column.
-// The db layer writes it within the finding persistence transaction, and the server
-// layer's delivery engine reads it for filtering and rendering. It lives in this package
-// because it is a notification-domain payload: db only serializes it without
-// interpreting field semantics.
+// Snapshot is the contract for the notification_events.snapshot JSONB column.
+// The writer is the vulnerability persistence transaction in the db layer; the
+// readers are the delivery engine and filter matching in the server layer. The
+// definition lives in this package because it is the payload of the
+// "notification domain": db only serializes it and does not understand the fields.
 //
-// Why store finding fields redundantly instead of querying them at render time:
-// findings may later be renamed, re-rated, or change status, whereas notifications
-// should reflect the conclusion at the time of the event--re-querying could produce
-// a misleading "changed to low afterward" alert. It also avoids joining
-// findings/tasks/assets during fan-out and rendering.
+// Why store vulnerability fields redundantly instead of looking them up at render
+// time: a vulnerability can be renamed, re-severitied, or re-statused after the
+// fact, while a pushed message must reflect the conclusion **at the moment of the
+// event** — a lookup would produce the dangerously misleading "later downgraded to
+// low" content. As a bonus, fan-out and rendering do not need to JOIN the
+// findings/tasks/assets tables.
 type Snapshot struct {
 	// Event kind: finding_created / finding_status_changed
 	Kind      string  `json:"kind"`
@@ -26,28 +27,32 @@ type Snapshot struct {
 	ToStatus   string `json:"to_status,omitempty"`
 }
 
-// Item represents a finding to be rendered and sent by a notification channel.
+// Item is a single vulnerability to be pushed, rendered by channels.
 type Item struct {
 	FindingID int64
 	Name      string
 	VulnClass string
 	Severity  string
 	Summary   string
-	// Assets contains resolved display names (e.g., domains or IPs), populated by
-	// the server layer because this package has no database access.
+	// Assets holds the resolved display names of the assets (e.g. domain/IP).
+	// Filled by the server layer — this package never touches the database
+	// and has no way to look up names.
 	Assets []string
-	// DetailURL links back to the finding detail page; omitted when public_base_url is unset.
+	// DetailURL is the backlink to the vulnerability details; empty means
+	// public_base_url is not configured and rendering omits it.
 	DetailURL string
-	// Used only for status-change events; rendered as "Pending -> Fixed" when both are non-empty.
+	// Only for status-change events; when both are non-empty, rendered as
+	// "Pending → Fixed".
 	FromStatus string
 	ToStatus   string
 }
 
-// IsStatusChange reports whether this item represents a status-change event.
+// IsStatusChange reports whether this item is a status-change event.
 func (i Item) IsStatusChange() bool { return i.FromStatus != "" || i.ToStatus != "" }
 
-// Title returns the display title for the item: prefers the human-assigned name,
-// falls back to vulnclass, and uses a placeholder if both are empty--never an empty title.
+// Title returns the display title of the item: prefer the human-assigned name,
+// fall back to the vulnerability class vulnclass, and use a placeholder when both
+// are empty — never emit an empty title.
 func (i Item) Title() string {
 	if i.Name != "" {
 		return i.Name
@@ -55,20 +60,47 @@ func (i Item) Title() string {
 	if i.VulnClass != "" {
 		return i.VulnClass
 	}
-	return "(Unnamed Finding)"
+	return "(unnamed vulnerability)"
 }
 
-// Message is the complete payload for a single channel delivery.
+// Message is the complete content of one channel send.
 type Message struct {
-	// Length 1 for single-item pushes; a full batch for digest notifications.
-	// An empty slice is invalid; callers must ensure at least one item.
+	// Length is 1 for a single push; a whole batch for a digest push.
+	// An empty slice is illegal; callers must guarantee at least one item.
 	Items []Item
-	// When Batch=true, render as a digest message with a summary title, time window, and count.
+	// Batch=true renders as a digest message (different title, with time window
+	// and item count).
 	Batch bool
-	// WindowMinutes is the digest window in minutes, used in "Last N minutes" text when Batch=true.
-	// Passed explicitly from config rather than computed via time.Since at render time so
-	// rendering remains deterministic and easy to test.
+	// WindowMinutes is the digest period (in minutes), used only with Batch=true
+	// for the "in the last N minutes" wording. Deliberately passed in explicitly
+	// from configuration instead of computing time.Since at render time: keeping
+	// rendering deterministic makes it testable.
 	WindowMinutes int
-	// HomeURL is the platform dashboard URL (global public_base_url); omitted if empty.
+	// HomeURL is the platform dashboard address (global public_base_url); empty
+	// means no dashboard entry is included.
 	HomeURL string
+	// Limits are the truncation limits to render with; nil means the defaults.
+	// A pointer because the zero value is meaningful (no truncation).
+	Limits *Limits
+}
+
+// Limits are the render-time truncation limits of a message, configured
+// globally (see the server's notify_summary_max_runes / notify_assets_max_shown
+// settings). In both fields 0 means no truncation; each channel's own length
+// cap remains the final guard.
+type Limits struct {
+	// SummaryRunes is how many characters the summary of a single push is
+	// compressed to.
+	SummaryRunes int
+	// AssetsShown is the maximum number of assets listed per vulnerability.
+	AssetsShown int
+}
+
+// limits returns the limits to render with, falling back to the defaults when
+// none were passed in.
+func (m Message) limits() Limits {
+	if m.Limits == nil {
+		return Limits{SummaryRunes: DefaultMaxSummaryRunes, AssetsShown: DefaultMaxAssetsShown}
+	}
+	return *m.Limits
 }

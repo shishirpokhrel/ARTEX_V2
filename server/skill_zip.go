@@ -14,19 +14,20 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-// Go's archive/zip only includes built-in decompressors for Store (0) and Deflate (8),
-// returning "zip: unsupported compression algorithm" for other methods. Archivers often
-// produce other methods under non-default settings (bzip2 in 7-Zip, zstd in WinZip),
-// so we register the two pure-Go decompressors we can support; for methods we genuinely
-// cannot decode (Deflate64 / LZMA / XZ / PPMd / encrypted archives), we return a clear
-// error before extraction instead of exposing the low-level error directly to the user.
+// Go's archive/zip ships only Store(0) and Deflate(8) decompressors; any other
+// method returns "zip: unsupported compression algorithm". Archivers at
+// non-default settings often write other methods (7-Zip's bzip2, WinZip's
+// zstd), so the two a pure-Go build can decode are registered here; the ones we
+// truly cannot decode (Deflate64 / LZMA / XZ / PPMd / encrypted archives) get a
+// clear error message before extraction instead of surfacing the raw
+// underlying error to the user.
 const (
 	zipMethodStore     = 0
 	zipMethodDeflate   = 8
 	zipMethodDeflate64 = 9
 	zipMethodBzip2     = 12
 	zipMethodLZMA      = 14
-	zipMethodZstdPKW   = 20 // legacy method ID assigned to zstd by PKWARE
+	zipMethodZstdPKW   = 20 // the number PKWARE originally assigned to zstd
 	zipMethodZstd      = 93
 	zipMethodXZ        = 95
 	zipMethodJPEG      = 96
@@ -62,7 +63,7 @@ func zipMethodName(m uint16) string {
 func newSkillZipReader(buf []byte) (*zip.Reader, error) {
 	zr, err := zip.NewReader(bytes.NewReader(buf), int64(len(buf)))
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse archive (must be zip format): %w", err)
+		return nil, fmt.Errorf("cannot parse archive (must be zip format): %w", err)
 	}
 	zr.RegisterDecompressor(zipMethodBzip2, func(r io.Reader) io.ReadCloser {
 		return io.NopCloser(bzip2.NewReader(r))
@@ -91,17 +92,17 @@ func skillZipEntries(zr *zip.Reader) []skillZipEntry {
 		name := zipEntryName(f)
 		if strings.HasPrefix(name, "__MACOSX/") || strings.Contains(name, "/__MACOSX/") ||
 			path.Base(name) == ".DS_Store" {
-			continue // macOS archive metadata
+			continue // macOS archiving leftovers
 		}
 		out = append(out, skillZipEntry{f: f, name: name})
 	}
 	return out
 }
 
-// zipEntryName returns the entry path as UTF-8. 7-Zip / WinRAR / File Explorer on
-// Windows may write Chinese filenames into zip archives in GBK without setting the
-// UTF-8 flag bit; Go preserves those bytes verbatim, which are neither valid UTF-8
-// nor pass path validation -- decode via GBK as a fallback here.
+// zipEntryName returns the entry path as UTF-8. 7-Zip / WinRAR / Explorer on
+// Windows write Chinese filenames as GBK bytes when the UTF-8 flag is not set,
+// and Go keeps those bytes verbatim, leaving a name that is neither valid UTF-8
+// nor able to pass path validation — fall back to GBK decoding here.
 func zipEntryName(f *zip.File) string {
 	if utf8.ValidString(f.Name) {
 		return f.Name
@@ -117,14 +118,15 @@ func zipEntryName(f *zip.File) string {
 func checkSkillZipMethods(entries []skillZipEntry) error {
 	for _, e := range entries {
 		if e.f.Flags&0x1 != 0 || e.f.Method == zipMethodAES {
-			return fmt.Errorf("archive is encrypted (%s), please upload an unencrypted zip", e.name)
+			return fmt.Errorf("archive is encrypted (%s); please upload an unencrypted zip", e.name)
 		}
 		switch e.f.Method {
 		case zipMethodStore, zipMethodDeflate, zipMethodBzip2, zipMethodZstd, zipMethodZstdPKW:
 		default:
 			return fmt.Errorf("archive uses unsupported compression method %s (method %d): %s. "+
-				"Please repackage using Store or Deflate (choose Deflate in 7-Zip/WinRAR, "+
-				"or use the OS built-in compress option or `zip -r`)",
+				"Please repack with \"Store\" or \"Deflate\" (choose Deflate as the compression "+
+				"method in 7-Zip/WinRAR, use the built-in \"Compress/Send to compressed folder\", "+
+				"or the zip -r command)",
 				zipMethodName(e.f.Method), e.f.Method, e.name)
 		}
 	}

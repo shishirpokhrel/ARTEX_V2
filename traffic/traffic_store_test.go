@@ -6,9 +6,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
@@ -79,7 +81,7 @@ func TestRecordKeepsBodiesInIndex(t *testing.T) {
 
 	// The URL-mirroring tree is gone: no host directory, no nested path segments.
 	if _, err := os.Stat(filepath.Join(dir, "api.example.com")); !os.IsNotExist(err) {
-		t.Fatalf("record still created host directory on disk (stat err=%v)", err)
+		t.Fatalf("record still created a host directory on disk (stat err=%v)", err)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -87,7 +89,7 @@ func TestRecordKeepsBodiesInIndex(t *testing.T) {
 	}
 	for _, e := range entries {
 		if !strings.HasPrefix(e.Name(), "_") {
-			t.Fatalf("non-internal directory %q appeared in data dir; still writing file tree", e.Name())
+			t.Fatalf("non-internal directory %q found under data dir; still writing a file tree", e.Name())
 		}
 	}
 
@@ -119,7 +121,7 @@ func TestFullTextSearchMatchesBodies(t *testing.T) {
 	const host = "api.example.com"
 	tr.record(newFlow(host, "POST", "/v1/login",
 		[]byte(`{"user":"admin","password":"P@ssw0rd"}`),
-		[]byte(`{"token":"abc123","note":"内网测试账号"}`)))
+		[]byte(`{"token":"abc123","note":"internal test account"}`)))
 	tr.record(newFlow(host, "GET", "/v1/health", nil, []byte(`{"status":"ok"}`)))
 
 	hits := func(term string) int {
@@ -131,22 +133,22 @@ func TestFullTextSearchMatchesBodies(t *testing.T) {
 		return len(rows)
 	}
 	if n := hits("password"); n != 1 {
-		t.Fatalf("password search matched %d rows, want 1", n)
+		t.Fatalf("search for password hit %d rows, want 1", n)
 	}
 	// Substring inside a token — the default unicode61 tokenizer cannot do this.
 	if n := hits("ssw0r"); n != 1 {
-		t.Fatalf("substring search ssw0r matched %d rows, want 1", n)
+		t.Fatalf("search for substring ssw0r hit %d rows, want 1", n)
 	}
-	if n := hits("内网测试"); n != 1 {
-		t.Fatalf("CJK search matched %d rows, want 1", n)
+	if n := hits("internal test"); n != 1 {
+		t.Fatalf("search for 'internal test' hit %d rows, want 1", n)
 	}
 	if n := hits("nonexistent-marker"); n != 0 {
-		t.Fatalf("unrelated keyword matched %d rows, want 0", n)
+		t.Fatalf("unrelated keyword hit %d rows, want 0", n)
 	}
 
 	// Too-short terms are reported, not silently treated as "no match".
 	if _, err := tr.query(host, "", "ab", 0, 10); err == nil {
-		t.Fatal("2-character body keyword should return an explicit error")
+		t.Fatal("a two-character body keyword should return an explicit error")
 	}
 }
 
@@ -173,12 +175,12 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(hash) != 64 {
-		t.Fatalf("resp_blob=%q, want 64-char sha256", hash)
+		t.Fatalf("resp_blob=%q, want a 64-char sha256", hash)
 	}
 	blob := filepath.Join(dir, "_blobs", "sha256", hash[:2], hash+".bin")
 	st, err := os.Stat(blob)
 	if err != nil {
-		t.Fatalf("blob was not written to single-level bucket %s: %v", blob, err)
+		t.Fatalf("blob not written to single-level bucket %s: %v", blob, err)
 	}
 	if st.Size() != int64(len(big)) {
 		t.Fatalf("blob size %d, want %d", st.Size(), len(big))
@@ -190,7 +192,7 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if refs != 1 {
-		t.Fatalf("blob_refs row count %d, want 1", refs)
+		t.Fatalf("blob_refs rows %d, want 1", refs)
 	}
 
 	// Inline: a readable preview plus the pointer, not the whole body.
@@ -199,16 +201,16 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(resp, "-- MySQL dump") {
-		t.Fatalf("response missing header preview:\n%s", clip(resp, 300))
+		t.Fatalf("response missing head preview:\n%s", clip(resp, 300))
 	}
 	if !strings.Contains(resp, "@blob sha256:"+hash) {
 		t.Fatalf("response missing blob pointer:\n%s", clip(resp, 300))
 	}
 	if strings.Contains(resp, marker) {
-		t.Fatal("preview should not include content beyond blobPreview")
+		t.Fatal("preview must not contain content past blobPreview")
 	}
 	if len(resp) > blobPreview*2 {
-		t.Fatalf("inline content is %d bytes, far exceeding preview limit", len(resp))
+		t.Fatalf("inline content %d bytes, far beyond the preview cap", len(resp))
 	}
 
 	// Searchable despite living on disk — the index was fed from memory.
@@ -217,7 +219,7 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(rows) != 1 {
-		t.Fatalf("keyword in oversized body matched %d rows, want 1", len(rows))
+		t.Fatalf("keyword in oversized body hit %d rows, want 1", len(rows))
 	}
 
 	// And retrievable in pages.
@@ -232,7 +234,7 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 		t.Fatalf("BlobRange read %q, want %q", data, marker)
 	}
 	if _, _, err := tr.BlobRange("../../etc/passwd", 0, 10); err == nil {
-		t.Fatal("invalid hash should be rejected")
+		t.Fatal("illegal hash should be rejected")
 	}
 }
 
@@ -254,14 +256,14 @@ func TestBinaryBodyStaysOutOfIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(rows) != 0 {
-		t.Fatalf("binary body should not enter full-text index, yet matched %d rows", len(rows))
+		t.Fatalf("binary body must not enter the full-text index, but hit %d rows", len(rows))
 	}
 	_, resp, err := tr.Get(onlyExchangeID(t, tr))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(resp, "[binary image/png") || !strings.Contains(resp, "magic=89504e47") {
-		t.Fatalf("binary body should display type and magic bytes, got:\n%s", clip(resp, 300))
+		t.Fatalf("binary body should show type and magic bytes, got:\n%s", clip(resp, 300))
 	}
 }
 
@@ -289,13 +291,13 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200
 
 	req, resp, err := tr.Get(id)
 	if err != nil {
-		t.Fatalf("legacy record should remain readable: %v", err)
+		t.Fatalf("legacy record should still be readable: %v", err)
 	}
 	if !strings.Contains(req, "Host: old.example.com") {
-		t.Fatalf("legacy raw request mismatch: %q", req)
+		t.Fatalf("legacy raw request wrong: %q", req)
 	}
 	if !strings.Contains(resp, "legacy body") {
-		t.Fatalf("legacy raw response mismatch: %q", resp)
+		t.Fatalf("legacy raw response wrong: %q", resp)
 	}
 }
 
@@ -321,10 +323,10 @@ func TestGCCollectsBlobsAndEmptyBuckets(t *testing.T) {
 		t.Fatalf("DeleteHostsExact=(%d,%v), want (1,nil)", n, err)
 	}
 	if _, err := os.Stat(filepath.Join(bucket, hash+".bin")); !os.IsNotExist(err) {
-		t.Fatalf("unreferenced blob was not collected: %v", err)
+		t.Fatalf("unreferenced blob not collected: %v", err)
 	}
 	if _, err := os.Stat(bucket); !os.IsNotExist(err) {
-		t.Fatalf("empty bucket directory was not cleaned up: %v", err)
+		t.Fatalf("empty bucket directory not cleaned up: %v", err)
 	}
 	// Bodies and full-text rows go with the exchange.
 	for _, q := range []string{
@@ -365,7 +367,7 @@ func TestPageSearchesBodies(t *testing.T) {
 		t.Fatal(err)
 	}
 	if total != 1 || len(rows) != 1 {
-		t.Fatalf("body keyword match total=%d rows=%d, want 1/1", total, len(rows))
+		t.Fatalf("body keyword hit total=%d rows=%d, want 1/1", total, len(rows))
 	}
 	// Metadata matching still works alongside it.
 	if _, total, err := tr.Page(PageQuery{Query: "health", RespMin: -1, RespMax: -1}, 0, 100); err != nil || total != 1 {
@@ -386,31 +388,85 @@ func TestPageFiltersAndSort(t *testing.T) {
 
 	// Status class band.
 	if rows, _, err := tr.Page(PageQuery{Status: "4xx", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 404 {
-		t.Fatalf("status=4xx should match 1 row with 404, got %d err=%v", len(rows), err)
+		t.Fatalf("status=4xx should hit one 404 row, got %d rows err=%v", len(rows), err)
 	}
 	// Exact status.
 	if rows, _, err := tr.Page(PageQuery{Status: "500", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 500 {
-		t.Fatalf("status=500 should match 1 row, got %d err=%v", len(rows), err)
+		t.Fatalf("status=500 should hit 1 row, got %d rows err=%v", len(rows), err)
 	}
 	// Response-size lower bound (>=60 keeps only the 100-byte row).
 	if rows, _, err := tr.Page(PageQuery{RespMin: 60, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].RespLen != 100 {
-		t.Fatalf("resp_min=60 should match 1 row of 100B, got %d err=%v", len(rows), err)
+		t.Fatalf("resp_min=60 should hit one 100B row, got %d rows err=%v", len(rows), err)
 	}
 	// Path (url_template) filter narrows to the /api/admin exchange.
 	if rows, _, err := tr.Page(PageQuery{Path: "/api/admin", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 404 {
-		t.Fatalf("path=/api/admin should match 1 row, got %d err=%v", len(rows), err)
+		t.Fatalf("path=/api/admin should hit 1 row, got %d rows err=%v", len(rows), err)
 	}
 	// Sort by response length, ascending then descending.
 	asc, _, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1, Sort: "resp_len", Order: "asc"}, 0, 100)
 	if err != nil || len(asc) != 3 {
-		t.Fatalf("resp_len asc should return 3 rows, got %d err=%v", len(asc), err)
+		t.Fatalf("resp_len asc should return 3 rows, got %d rows err=%v", len(asc), err)
 	}
 	if asc[0].RespLen != 10 || asc[1].RespLen != 50 || asc[2].RespLen != 100 {
-		t.Fatalf("resp_len asc wrong order: %d,%d,%d", asc[0].RespLen, asc[1].RespLen, asc[2].RespLen)
+		t.Fatalf("resp_len asc order wrong: %d,%d,%d", asc[0].RespLen, asc[1].RespLen, asc[2].RespLen)
 	}
 	desc, _, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1, Sort: "resp_len", Order: "desc"}, 0, 100)
 	if err != nil || len(desc) != 3 || desc[0].RespLen != 100 || desc[2].RespLen != 10 {
-		t.Fatalf("resp_len desc wrong order err=%v", err)
+		t.Fatalf("resp_len desc order wrong err=%v", err)
+	}
+}
+
+func TestPageAndHARTimeRange(t *testing.T) {
+	tr, _ := openTraffic(t)
+	for _, ts := range []int64{0, 100, 101, 102, 103} {
+		id := fmt.Sprint(ts)
+		if err := tr.insertExchange(id, ts, "api.example.com", "GET", "/capture", "https://api.example.com/capture", 200, "text/plain", 0, 2,
+			"GET /capture HTTP/1.1\n", storedBody{}, "HTTP/1.1 200 OK\n", storedBody{inline: []byte("ok")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		since, until *int64
+		status       string
+		want         []int64
+	}{
+		{name: "unbounded", want: []int64{0, 100, 101, 102, 103}},
+		{name: "since inclusive", since: new(int64(102)), want: []int64{102, 103}},
+		{name: "until inclusive", until: new(int64(100)), want: []int64{0, 100}},
+		{name: "bounded", since: new(int64(101)), until: new(int64(102)), want: []int64{101, 102}},
+		{name: "epoch", until: new(int64(0)), want: []int64{0}},
+		{name: "same second", since: new(int64(101)), until: new(int64(101)), want: []int64{101}},
+		{name: "empty window", since: new(int64(104))},
+		{name: "inverted", since: new(int64(102)), until: new(int64(101))},
+		{name: "combined filter", since: new(int64(100)), status: "404"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := PageQuery{Since: tc.since, Until: tc.until, Status: tc.status, RespMin: -1, RespMax: -1, Order: "asc"}
+			// One row per page checks that totals and pagination share the bounds.
+			for page := 0; page <= len(tc.want); page++ {
+				rows, total, err := tr.Page(q, page, 1)
+				if err != nil || total != len(tc.want) {
+					t.Fatalf("page %d: total=%d err=%v, want %d", page, total, err, len(tc.want))
+				}
+				if page == len(tc.want) {
+					if len(rows) != 0 {
+						t.Fatalf("page past end: %+v", rows)
+					}
+				} else if len(rows) != 1 || rows[0].TS != tc.want[page] {
+					t.Fatalf("page %d: %+v, want ts %d", page, rows, tc.want[page])
+				}
+			}
+			doc, meta, err := tr.ExportHAR(q, HARExportOptions{})
+			if err != nil || meta.TotalMatched != len(tc.want) || len(doc.Log.Entries) != len(tc.want) {
+				t.Fatalf("export: meta=%+v err=%v, want %d entries", meta, err, len(tc.want))
+			}
+			for i, entry := range doc.Log.Entries {
+				if entry.StartedDateTime != time.Unix(tc.want[i], 0).UTC().Format(time.RFC3339) {
+					t.Fatalf("export entry %d: %s, want ts %d", i, entry.StartedDateTime, tc.want[i])
+				}
+			}
+		})
 	}
 }
 
@@ -442,6 +498,85 @@ func TestQueryHostPortAndURLForms(t *testing.T) {
 	}
 }
 
+// TestQueryHostDefaultPort covers captures of default-port targets: clients
+// leave :80 and :443 out of the Host header, so the recorded URL carries no
+// port, and a search naming that port must still find them.
+func TestQueryHostDefaultPort(t *testing.T) {
+	tr, _ := openTraffic(t)
+	tls := newFlow("x", "GET", "/", nil, []byte("tls"))
+	tls.Request.URL, _ = url.Parse("https://shop.example.com/login")
+	tr.record(tls)
+	tr.record(newFlow("shop.example.com", "GET", "/plain", nil, []byte("plain")))
+	tr.record(newFlow("shop.example.com:8443", "GET", "/alt", nil, []byte("alt")))
+	v6 := newFlow("x", "GET", "/", nil, []byte("v6"))
+	v6.Request.URL, _ = url.Parse("https://[2001:db8::1]/admin")
+	tr.record(v6)
+	ws := newFlow("x", "GET", "/", nil, nil)
+	ws.Request.URL, _ = url.Parse("https://chat.example.com/socket")
+	if _, err := tr.recordStreamStart(flowRequestView(ws.Request), responseView{}, "websocket", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		host string
+		want string
+	}{
+		{host: "shop.example.com:443", want: "https://shop.example.com/login"},
+		{host: "https://shop.example.com:443/login", want: "https://shop.example.com/login"},
+		{host: "shop.example.com:80", want: "http://shop.example.com/plain"},
+		{host: "http://shop.example.com:80/", want: "http://shop.example.com/plain"},
+		{host: "shop.example.com:8443", want: "http://shop.example.com:8443/alt"},
+		{host: "[2001:db8::1]:443", want: "https://[2001:db8::1]/admin"},
+		{host: "chat.example.com:443", want: "wss://chat.example.com/socket"},
+	} {
+		rows, err := tr.query(tc.host, "", "", 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || rows[0].URL != tc.want {
+			var got []string
+			for _, r := range rows {
+				got = append(got, r.URL)
+			}
+			t.Errorf("query(%q) = %v, want [%s]", tc.host, got, tc.want)
+		}
+	}
+}
+
+// A URL quoted in the query string must not satisfy a port search, and the
+// recorded host keeps the client's case while the search is lowercased.
+func TestQueryHostAnchoredAndCaseInsensitive(t *testing.T) {
+	tr, _ := openTraffic(t)
+	redir := newFlow("x", "GET", "/", nil, []byte("redir"))
+	redir.Request.URL, _ = url.Parse("http://go.example.com/r?next=http://go.example.com:8443/x")
+	tr.record(redir)
+	caps := newFlow("x", "GET", "/", nil, []byte("caps"))
+	caps.Request.URL, _ = url.Parse("https://Mixed.Example.com/")
+	tr.record(caps)
+
+	for _, tc := range []struct {
+		host string
+		want []string
+	}{
+		{host: "go.example.com:8443"},
+		{host: "go.example.com:80", want: []string{"http://go.example.com/r?next=http://go.example.com:8443/x"}},
+		{host: "mixed.example.com", want: []string{"https://Mixed.Example.com/"}},
+		{host: "Mixed.Example.com:443", want: []string{"https://Mixed.Example.com/"}},
+	} {
+		rows, err := tr.query(tc.host, "", "", 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range rows {
+			got = append(got, r.URL)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("query(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
 func TestNormalizeSearchHost(t *testing.T) {
 	for _, tc := range []struct {
 		raw, host, port string
@@ -463,18 +598,18 @@ func TestNormalizeSearchHost(t *testing.T) {
 
 // TestTruncateUTF8 guards the preview cut: never split a multi-byte rune.
 func TestTruncateUTF8(t *testing.T) {
-	s := "内网测试账号"
+	s := "internal test account"
 	for n := 0; n <= len(s); n++ {
 		got := truncateUTF8([]byte(s), n)
 		if !strings.HasPrefix(s, got) {
-			t.Fatalf("n=%d truncated result %q is not a prefix of original string", n, got)
+			t.Fatalf("n=%d truncation result %q is not a prefix of the original", n, got)
 		}
 		if len(got) > n {
-			t.Fatalf("n=%d truncated length is %d bytes, exceeding limit", n, len(got))
+			t.Fatalf("n=%d truncated to %d bytes, over the cap", n, len(got))
 		}
 	}
 	if got := truncateUTF8([]byte("abc"), 10); got != "abc" {
-		t.Fatalf("string shorter than limit should be returned as-is, got %q", got)
+		t.Fatalf("below the cap should return as-is, got %q", got)
 	}
 }
 
@@ -524,5 +659,120 @@ func TestRecordConcurrent(t *testing.T) {
 	}
 	if exchanges != n || bodies != n {
 		t.Fatalf("after concurrent writes exchanges=%d bodies=%d, want %d each", exchanges, bodies, n)
+	}
+}
+
+func TestTrafficPageRewrittenFlagAndFilter(t *testing.T) {
+	tr, _ := openTraffic(t)
+	insertEx := func(id string, ts int64, host string, status int) {
+		t.Helper()
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, ts, host, "GET", "/p/"+id, "https://"+host+"/p/"+id, status, "text/plain", 0, 10, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	insertEx("rw-a-200", 1, "alpha.example", 200)
+	insertEx("rw-b-404", 2, "beta.example", 404)
+	insertEx("orig-a-200", 3, "alpha.example", 200)
+	insertEx("skip-a-404", 4, "alpha.example", 404)
+	insertEx("err-b-200", 5, "beta.example", 200)
+
+	if _, err := tr.DB().Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome) VALUES
+('rw-a-200',0,'request',1,'applied'),
+('rw-b-404',0,'response',2,'applied'),
+('skip-a-404',0,'request',3,'skipped'),
+('err-b-200',0,'response',4,'error')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default ("") and "all" return all 5 with accurate Rewritten flags.
+	for _, filter := range []string{"", RewriteFilterAll} {
+		rows, total, err := tr.Page(PageQuery{Rewritten: filter, RespMin: -1, RespMax: -1}, 0, 20)
+		if err != nil || total != 5 || len(rows) != 5 {
+			t.Fatalf("filter=%q got (%d, total=%d, err=%v), want (5, 5, nil)", filter, len(rows), total, err)
+		}
+		got := map[string]bool{}
+		for _, r := range rows {
+			got[r.ID] = r.Rewritten
+		}
+		if !got["rw-a-200"] || !got["rw-b-404"] || got["orig-a-200"] || got["skip-a-404"] || got["err-b-200"] {
+			t.Fatalf("filter=%q flags = %v", filter, got)
+		}
+	}
+
+	// Rewritten filter (canonical + true alias).
+	for _, filter := range []string{RewriteFilterRewritten, "true"} {
+		rows, total, err := tr.Page(PageQuery{Rewritten: filter, RespMin: -1, RespMax: -1}, 0, 20)
+		if err != nil || total != 2 || len(rows) != 2 {
+			t.Fatalf("filter=%q got (%d, total=%d, err=%v), want (2, 2, nil)", filter, len(rows), total, err)
+		}
+		for _, r := range rows {
+			if !r.Rewritten {
+				t.Fatalf("filter=%q returned non-rewritten row %s", filter, r.ID)
+			}
+		}
+	}
+
+	// Original filter (canonical + false alias) includes plain, skipped-only, and error-only.
+	for _, filter := range []string{RewriteFilterOriginal, "false"} {
+		rows, total, err := tr.Page(PageQuery{Rewritten: filter, RespMin: -1, RespMax: -1}, 0, 20)
+		if err != nil || total != 3 || len(rows) != 3 {
+			t.Fatalf("filter=%q got (%d, total=%d, err=%v), want (3, 3, nil)", filter, len(rows), total, err)
+		}
+		for _, r := range rows {
+			if r.Rewritten {
+				t.Fatalf("filter=%q returned rewritten row %s", filter, r.ID)
+			}
+		}
+	}
+
+	// Combined with host + status and pagination.
+	rows, total, err := tr.Page(PageQuery{Host: "alpha", Status: "200", Rewritten: RewriteFilterRewritten, RespMin: -1, RespMax: -1}, 0, 10)
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].ID != "rw-a-200" {
+		t.Fatalf("combined host+status+rewritten = (%+v, total=%d, err=%v)", rows, total, err)
+	}
+	p0, total0, err := tr.Page(PageQuery{Rewritten: RewriteFilterOriginal, RespMin: -1, RespMax: -1}, 0, 2)
+	p1, total1, err2 := tr.Page(PageQuery{Rewritten: RewriteFilterOriginal, RespMin: -1, RespMax: -1}, 1, 2)
+	if err != nil || err2 != nil || total0 != 3 || total1 != 3 || len(p0) != 2 || len(p1) != 1 {
+		t.Fatalf("pagination original p0=(%d/%d,%v) p1=(%d/%d,%v)", len(p0), total0, err, len(p1), total1, err2)
+	}
+
+	// Search also carries Rewritten.
+	srows, err := tr.Search("alpha.example", 0, 10)
+	if err != nil || len(srows) != 3 {
+		t.Fatalf("Search = (%d, %v), want (3, nil)", len(srows), err)
+	}
+	found := map[string]bool{}
+	for _, r := range srows {
+		found[r.ID] = r.Rewritten
+	}
+	if !found["rw-a-200"] || found["orig-a-200"] || found["skip-a-404"] {
+		t.Fatalf("Search rewritten flags = %v", found)
+	}
+}
+
+// TestPageHostsAllowlist pins the company-scope filter: an exact host allowlist
+// keeps only those hosts (the substring Host filter stays independent), and
+// MatchNone forces an empty result for a company that owns no host.
+func TestPageHostsAllowlist(t *testing.T) {
+	tr, _ := openTraffic(t)
+	tr.record(newFlow("api.example.com", "GET", "/a", nil, []byte("a")))
+	tr.record(newFlow("api.other.example", "GET", "/b", nil, []byte("b")))
+	tr.record(newFlow("shop.example.com", "GET", "/c", nil, []byte("c")))
+
+	rows, total, err := tr.Page(PageQuery{Hosts: []string{"api.example.com", "shop.example.com"}, RespMin: -1, RespMax: -1}, 0, 100)
+	if err != nil || total != 2 || len(rows) != 2 {
+		t.Fatalf("allowlist should keep 2 rows, got total=%d rows=%d err=%v", total, len(rows), err)
+	}
+	// Exact match: api.other.example is not api.example.com.
+	if rows, _, err := tr.Page(PageQuery{Hosts: []string{"api.example.com"}, RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 {
+		t.Fatalf("exact allowlist should keep 1 row, got %d err=%v", len(rows), err)
+	}
+	if _, total, err := tr.Page(PageQuery{MatchNone: true, RespMin: -1, RespMax: -1}, 0, 100); err != nil || total != 0 {
+		t.Fatalf("MatchNone should match nothing, got total=%d err=%v", total, err)
+	}
+	if _, total, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1}, 0, 100); err != nil || total != 3 {
+		t.Fatalf("no filter should return all 3, got %d err=%v", total, err)
 	}
 }

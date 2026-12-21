@@ -76,7 +76,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Notes = strings.TrimSpace(req.Notes)
 	if utf8.RuneCountInString(req.Notes) > 4000 {
-		writeErr(w, 400, "retest notes must be at most 4000 characters")
+		writeErr(w, 400, "retest notes are limited to 4000 characters")
 		return
 	}
 	f, err := pg.GetFinding(id)
@@ -94,7 +94,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a == nil || !a.Enabled {
-		writeErr(w, 409, "Finding retest agent does not exist or is disabled; please configure retester in Agent Management")
+		writeErr(w, 409, "the vulnerability retest agent does not exist or is not enabled; configure retester under Agent management")
 		return
 	}
 	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
@@ -104,7 +104,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
-			writeErr(w, 409, "Please enable and bind tool for the retest agent: "+key)
+			writeErr(w, 409, "enable and bind the tool for the retest agent: "+key)
 			return
 		}
 	}
@@ -143,14 +143,14 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 // arguments cannot redirect a result into a different finding or conversation.
 func (s *Server) findingRetestTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		roTool("get_finding_retest_context", "Read the finding evidence snapshot, retest status, additional notes, and current task constraints associated with the current retest session. Takes no parameters and only reads the current session.",
+		roTool("get_finding_retest_context", "Read the vulnerability evidence snapshot, retest status, supplementary notes, and current task constraints associated with the current retest session. No parameters; only the current session can be read.",
 			objSchema(map[string]any{}), func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 				r, err := s.m.pg.FindingRetestForConversation(ctx, intercept.ConvIDFromContext(ctx))
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
 				if r == nil {
-					return actool.Errorf("current session is not associated with a retest record; please start a retest from the finding detail page"), nil
+					return actool.Errorf("the current session is not associated with a retest record; start a retest from the finding details"), nil
 				}
 				var constraints []db.Constraint
 				f, err := s.m.pg.GetFinding(r.FindingID)
@@ -167,24 +167,33 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				}
 				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints})
 			}),
-		wrTool("record_finding_retest_result", "Save the single verdict for the current retest session; the original finding evidence and report remain unchanged. When the session succeeds with verdict 'fixed', the system automatically marks the finding as fixed; other verdicts keep the original status. Must provide evidence from actual checks performed; if inconclusive, specify the blocking reason.",
+		wrTool("record_finding_retest_result", "Save the single conclusion for the current retest session; the original vulnerability evidence and report stay unchanged. When the session ends successfully with a fixed verdict, the system automatically sets the vulnerability status to Fixed; other verdicts keep the original status. Evidence from this actual check is required; when it cannot be confirmed, state the blocking reason. negative_control is required for reproduced and fixed verdicts: record the equivalent benign/baseline check; without one the result is rejected, so use inconclusive when no control could be run.",
 			objSchema(map[string]any{
-				"verdict":  map[string]any{"type": "string", "enum": []string{"reproduced", "fixed", "inconclusive"}},
-				"summary":  strParam("Summary of this retest verdict"),
-				"evidence": strParam("Markdown: actual steps, observations, control checks, and basis for the verdict; if inconclusive, list what was checked and the blocking reason"),
+				"verdict":          map[string]any{"type": "string", "enum": []string{"reproduced", "fixed", "inconclusive"}},
+				"summary":          strParam("summary of this retest conclusion"),
+				"evidence":         strParam("Markdown: actual steps, observations, comparisons, and basis for the conclusion of this run; if unconfirmable, list what was checked and the blocking reason"),
+				"negative_control": strParam("required for reproduced and fixed, optional for inconclusive: exact equivalent benign/control request or command and its observed output distinguishing the vulnerability from a generic error or static response (max 4000 chars)"),
 			}, "verdict", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 				var a struct {
-					Verdict  string `json:"verdict"`
-					Summary  string `json:"summary"`
-					Evidence string `json:"evidence"`
+					Verdict         string `json:"verdict"`
+					Summary         string `json:"summary"`
+					Evidence        string `json:"evidence"`
+					NegativeControl string `json:"negative_control"`
 				}
 				if err := json.Unmarshal(in, &a); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				if err := s.m.pg.RecordFindingRetestResult(ctx, intercept.ConvIDFromContext(ctx), a.Verdict, a.Summary, a.Evidence); err != nil {
+				if strings.TrimSpace(a.Evidence) == "" {
+					return actool.Errorf("evidence is required"), nil
+				}
+				if err := s.m.pg.RecordFindingRetestResult(ctx, intercept.ConvIDFromContext(ctx), a.Verdict, a.Summary, a.Evidence, a.NegativeControl); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict})
+				return jsonResult(map[string]any{
+					"saved":                     true,
+					"verdict":                   a.Verdict,
+					"negative_control_recorded": strings.TrimSpace(a.NegativeControl) != "",
+				})
 			}),
 	}
 }
@@ -197,6 +206,9 @@ func (s *Server) seedFindingRetester() error {
 		bindings, _ := json.Marshal([]string{db.FindingRetestAgentKey})
 		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
 			return err
+		}
+		if t.Name() == "record_finding_retest_result" {
+			s.upgradeFindingRetestResultSchema(schema)
 		}
 	}
 	const flag = "finding_retester_seed_v1"
@@ -219,7 +231,7 @@ func (s *Server) seedFindingRetester() error {
 	}
 	var id int64
 	err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled)
-	VALUES ($1,'Finding Retest','Manually launched from finding details; reads original evidence and saves an independent retest verdict.','assistant',false,true)
+	VALUES ($1,'Vulnerability Retest','Started manually from finding details; reads the original evidence and saves an independent retest conclusion.','assistant',false,true)
 	ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -227,7 +239,7 @@ func (s *Server) seedFindingRetester() error {
 	if id > 0 {
 		var pid int64
 		if err = tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
-		VALUES ($1,1,$2,'Built-in default','system') RETURNING id`, id, agent.RetesterDefaultPrompt).Scan(&pid); err != nil {
+		VALUES ($1,1,$2,'built-in default','system') RETURNING id`, id, agent.RetesterDefaultPrompt).Scan(&pid); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
@@ -244,5 +256,27 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 	if err := s.m.pg.FinishFindingRetest(id, status, reason); err != nil {
 		// Surface failure to the conversation runner rather than inventing a result.
 		log.Printf("[retest %d] finish: %v", id, err)
+	}
+}
+
+// upgradeFindingRetestResultSchema adds optional properties introduced after
+// initial seeding (such as negative_control) to existing databases without
+// overwriting operator customizations.
+func (s *Server) upgradeFindingRetestResultSchema(raw []byte) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return
+	}
+	var properties map[string]json.RawMessage
+	if err := json.Unmarshal(obj["properties"], &properties); err != nil {
+		return
+	}
+	prop := properties["negative_control"]
+	if len(prop) == 0 {
+		return
+	}
+	if _, err := s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties','negative_control'],$1::jsonb,true),updated_at=now()
+WHERE key='record_finding_retest_result' AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? 'negative_control')`, string(prop)); err != nil {
+		log.Printf("[retest] upgrade record_finding_retest_result.negative_control: %v", err)
 	}
 }

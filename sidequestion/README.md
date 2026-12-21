@@ -1,66 +1,66 @@
 # ARTEX `/btw`
 
-Standard chat, task MainAgent, and the current task's own Workers support independent side questions. Type `/btw <question>` in the main input box to submit, or enter bare `/btw` or click the "Side Question" button to open history. Desktop uses a resizable sidebar; mobile uses a Drawer.
+Regular chats, task MainAgents, and the current task's own Workers support independent side questions. Type `/btw question` in the main input box to submit; an empty `/btw` or the "Side questions" button opens the history. Desktop uses a resizable sidebar; mobile uses a Drawer.
 
-Side-question answers are generated from a snapshot of the agent's context at submission time, supporting streaming display, follow-ups, stopping, and clearing. Closing the panel, refreshing the page, or disconnecting SSE does not cancel the model request. Stopping only affects the current side question; clearing cancels the active side question and deletes side-question history while preserving the main context snapshot.
+Side answers are generated from the agent context snapshot at submission time and support streaming display, follow-ups, stop, and clear. Closing the panel, refreshing the page, or disconnecting SSE does not cancel the model request. Stop only affects the current side question; clear cancels the side question and deletes the side history while keeping the main context snapshot.
 
 ## Implementation Boundaries
 
-Built with Go, norma v0.3.7, Next.js, and existing Markdown / ResizablePanel / Drawer / AlertDialog components; no norma source code was modified and no new dependencies were added for side questions. Planner, Workers inherited from other tasks, and tool-based subtask promotion are out of scope.
+Built on Go, norma v0.3.7, Next.js, and the existing Markdown / ResizablePanel / Drawer / AlertDialog components; norma source was not modified and no dependencies were added for side questions. Planner, Workers inherited from other tasks, and tool-type subtask promotion are out of scope.
 
 ```mermaid
 flowchart LR
-    A[Main Agent QueryDeps] --> B[Actual Provider Binding]
-    B --> C[Immutable Structured Snapshot]
-    B --> D[Main Agent Normal Tool Loop]
-    C --> E[(PostgreSQL Latest Snapshot)]
-    E --> F[Snapshot + Recent Completed Side Q&As + Question]
-    F --> G[SideQuestionService Single Provider Request]
-    G --> H[(Independent Side History and Usage)]
-    H --> I[Accumulated Answer SSE / Side Panel]
+    A[main agent QueryDeps] --> B[actual provider binding]
+    B --> C[immutable structured snapshot]
+    B --> D[main agent normal tool loop]
+    C --> E[(PostgreSQL latest snapshot)]
+    E --> F[snapshot + recent successful side Q&A + question]
+    F --> G[SideQuestionService single provider request]
+    G --> H[(independent side history and usage)]
+    H --> I[cumulative answer SSE / side panel]
 ```
 
-- `capture.go` marks main-loop requests only in `Options.Deps.CallModel / CallModelSync`. The provider decorator sits inside the concrete model and after outer pool selection, so it records the actual selected model; compaction and summarization requests do not overwrite snapshots.
-- Snapshots are published at request start, on complete model replies, and at run termination. In-flight partial replies are not published; tool calls remain paired via norma's `MessagesForAPI`, and tool results enter the snapshot at the next main model request or run termination. Stream aborts preserve the previous valid boundary.
-- Snapshots preserve structured messages, system prompts, tool definitions, and generation parameters via JSON deep copy. Model inference holds no snapshot locks or database transactions.
-- `SideQuestionService` calls the concrete Provider directly; when necessary, it generates side-question summaries first, and the final answer is only allowed one reduced retry on an initial context-overflow error before any text or tool call is output. It does not create an agent session or connect to tool executors, the main transcript, the activity stream, or the task graph, nor does it go through the task model-failover chain. Tool definitions are kept in the answering request for compatibility with existing structured tool context; summary requests receive no tools. Newly returned tool calls have no execution path.
-- Limit of 1 running request per parent session, at most 4 per service process, and a 120-second single-request timeout. Side questions use an independent cancellation context under the service lifecycle.
-- Side-question requests store a model config reference and non-sensitive identity metadata; credentials are fetched from the active config at request time. If the config is deleted or identity fields (model, protocol, base URL, etc.) change, the user must run the main Agent first to refresh the snapshot. Tests do not alter the product's default model.
+- `capture.go` only marks main-loop requests in `Options.Deps.CallModel / CallModelSync`. The provider decorator sits inside the concrete model, after route-pool outer selection, so it records the actually selected model; compaction and summary requests do not overwrite the snapshot.
+- Snapshots are published at request start, complete model replies, and run terminal states. Half-generated replies are not published; tool calls stay paired via norma's `MessagesForAPI`, and tool results enter the snapshot at the next main model request or run terminal state. A stream abort keeps the last valid boundary.
+- Snapshots preserve structured messages, system prompts, tool definitions, and generation parameters via JSON deep copy. Model inference holds no snapshot lock or database transaction.
+- `SideQuestionService` calls the concrete provider; it generates a side summary first when necessary, and the final answer may retry once after reduction only when the first attempt hits context overflow before any text/tool-call output. It creates no agent session and does not hook into the tool executor, main transcript, activity stream, or task graph, nor the task model-failover chain. Answers keep tool definitions only for compatibility with existing structured tool context; summary requests provide no tools. Newly returned tool calls have no execution path.
+- One running request per parent session, at most four per service process, 120-second timeout per request. Side questions use an independent cancellation context under the service lifecycle.
+- Side requests keep the model configuration reference and a non-sensitive identity digest; credentials are taken from the current configuration at request time. If the configuration is deleted, or identity fields such as model, protocol, or address change, the main agent must run first to update the snapshot. Tests do not change the product default model.
 
 ## Persistence and Recovery
 
-`db/schema.sql` automatically creates `side_question_sessions` and `side_question_requests`. The former stores the parent resource, latest snapshot, run ID, version, and clear generation; the latter stores the question, accumulated answer, status, model, snapshot timestamp, usage, event sequence, and pagination ordinal.
+`db/schema.sql` automatically creates `side_question_sessions` and `side_question_requests`. The former stores the parent resource, latest snapshot, run number, version, and cleanup generation; the latter stores the question, cumulative answer, status, model, snapshot time, usage, event sequence, and pagination ordinal.
 
-Parent session keys use either conversation ID or task ID + exploration ID + intent ID. Workers are not keyed by reusable execution slots.
+The parent session key uses the conversation ID, or task ID + exploration ID + intent ID. Workers do not use reusable execution-slot naming.
 
-Snapshots are coalesced per parent session and flushed every 250 ms; the database compares `(run_id, version)` to prevent stale overwrites. Before admitting a side question, the selected snapshot is persisted again. Large in-memory snapshots are released after successful persistence; pending versions are retained on failure. Accumulated answer content is flushed at most every 250 ms as stream events arrive, while terminal states are saved immediately with bounded retries on database errors.
+Snapshots are merged and written per parent session, flushed every 250 ms; the database compares `(run_id, version)` to prevent older versions from overwriting. The selected snapshot is saved again before a side submission. After a successful save, the large in-memory snapshot is released; on failure, the pending write version is kept. Cumulative answer content is written at most every 250 ms as stream events arrive, saved immediately at terminal state, with bounded retries on database errors.
 
-On service startup, leftover `running` requests are marked as `interrupted`, preserving already-persisted partial answers and usage without automatically replaying requests. The most recently persisted context can be used directly for the next question. Old sessions without a snapshot require running the main Agent first rather than reconstructing context from UI activity logs.
+On service start, leftover `running` requests are marked `interrupted`, keeping the persisted partial answer and usage without automatically replaying the request. The most recently saved context can be used directly for the next question. When an old session has no snapshot, the main agent must run first; context is not rebuilt from UI activity records.
 
-Clearing increments the clear generation and deletes requests; conditional updates prevent late callbacks from writing back. Physical parent deletion relies on foreign-key cascades, while Worker logical deletion removes side-question data in the same transaction and rejects subsequent late snapshots. Task archiving blocks new requests first, waits for main flows to stop, and cancels and waits for active side questions to flush; archive format is v3, remaining compatible with v1/v2 archives that lack side-question tables.
+Clearing increments the cleanup generation and deletes requests; conditional updates prevent late callbacks from writing back. Physical parent-resource deletion relies on foreign-key cascades; Worker logical deletion deletes side data in the same transaction and rejects subsequent late snapshots. Task archiving first blocks new requests, waits for the main flow to stop, then cancels and waits for side persistence; the archive format is v3 and remains compatible with v1/v2 archives without side tables.
 
-Full history is persisted and paginated by ordinal cursor at up to 20 items per page. Model requests replay at most the 20 most recent completed Q&A pairs verbatim while capping replay volume by token budget; older Q&As maintain an independent rolling summary. When the main context exceeds the budget, only the older portion of the side copy is summarized, preserving recent structured tool calls and results. Summarization, preparation progress, and usage share the side question's concurrency, cancellation, and 120-second timeout limits. See [Context Budget and Open-Source References](CONTEXT_BUDGET.md).
+History is fully preserved, returning at most 20 entries per page by ordinal cursor. Model requests replay at most the 20 most recent successful Q&A exchanges verbatim, with replay volume also bounded by the token budget; older exchanges are maintained in a separate rolling summary. When the main context exceeds budget, only the older part of the side copy is summarized, keeping recent structured tool calls and results. Summaries, preparation progress, and usage all fall under the side question's concurrency, cancellation, and 120-second timeout limits. See [Context Budget and Open-Source References](CONTEXT_BUDGET.md) for details.
 
 ## HTTP Contract
 
-The following paths serve as `{parent}`, reusing existing authentication and resource validation:
+The following paths serve as `{parent}`, using existing authentication and resource validation:
 
 - `/api/conversations/{id}`
 - `/api/tasks/{id}/chat`
 - `/api/tasks/{id}/intents/{iid}`
 
-| Request | Response and Behavior |
+| Request | Response and behavior |
 | --- | --- |
-| `GET {parent}/side-questions?before={ordinal}` | `items` sorted newest-to-oldest, separate `current` running state, `snapshot` metadata, and `next_cursor`; cursor `0` indicates the latest page / no next page |
-| `POST {parent}/side-questions` | JSON `{ "question": "...", "client_request_id": "UUID" }`; returns 202 with the request object for a new request; returns 200 with the existing object for the same ID and question |
-| `DELETE {parent}/side-questions` | Cancels and clears side-question Q&As for the current parent session |
-| `GET /api/side-questions/{requestID}/events` | `snapshot` SSE events with incrementing `id` and the full accumulated request object in `data`; emits `cleared` when cleared |
-| `POST /api/side-questions/{requestID}/cancel` | Explicit cancellation; terminal state can be read from history or SSE |
+| `GET {parent}/side-questions?before={ordinal}` | `items` ordered newest to oldest, independent `current` running status, `snapshot` metadata, `next_cursor`; cursor 0 means latest page / no next page |
+| `POST {parent}/side-questions` | JSON `{ "question": "…", "client_request_id": "UUID" }`; a new request returns 202 with the request object; the same ID and question return the existing object with 200 |
+| `DELETE {parent}/side-questions` | Cancel and clear the current parent session's side Q&A |
+| `GET /api/side-questions/{requestID}/events` | `snapshot` SSE events; `id` is an increasing sequence number, `data` is the full cumulative request object; `cleared` is sent on clear |
+| `POST /api/side-questions/{requestID}/cancel` | Explicit cancel; the terminal state can be read from history or SSE |
 
-Questions are capped at 4000 characters. Missing snapshots, changed model configs, a busy parent session, or idempotency ID conflicts return 409; hitting the global concurrency limit returns 429. Every SSE connection sends the accumulated state first without relying on previously received client chunks. The frontend merges updates by request ID + sequence and discards stale callbacks when switching parent sessions or clearing.
+Questions are capped at 4000 characters. No snapshot, model configuration change, a busy parent session, or an idempotency-ID conflict returns 409; the global concurrency limit returns 429. Every SSE connection first sends the cumulative status, not relying on text fragments the client received earlier. The frontend merges by request ID + sequence number and discards old callbacks when switching parent sessions or clearing.
 
-## Verification and References
+## Validation and References
 
-See [VALIDATION.md](VALIDATION.md) for automated checks, real model runs, and known limitations.
+Automated checks, real model usage, and known limitations: see [VALIDATION.md](VALIDATION.md).
 
-Standalone request design references [Grok CLI side-question.ts (pinned commit)](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/utils/side-question.ts), and execution isolation references [OpenCode (pinned commit)](https://github.com/anomalyco/opencode/tree/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b). ARTEX's context uses norma's structured messages rather than concatenating text from frontend logs.
+Independent request reference: [Grok CLI side-question.ts (pinned commit)](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/utils/side-question.ts); run isolation reference: [OpenCode (pinned commit)](https://github.com/anomalyco/opencode/tree/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b). ARTEX's context uses norma's structured messages, not text spliced from frontend logs.

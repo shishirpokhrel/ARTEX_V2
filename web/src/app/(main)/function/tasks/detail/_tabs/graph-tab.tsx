@@ -2,22 +2,22 @@
 
 import * as React from "react";
 
-import { Card, CardContent } from "@/components/ui/card";
 import { ExplorationGraph } from "@/components/exploration-graph";
+import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import type { Edge, TaskNode } from "@/lib/types";
 
 export function GraphTab({ taskId }: { taskId: string }) {
   const [nodes, setNodes] = React.useState<TaskNode[]>([]);
   const [edges, setEdges] = React.useState<Edge[]>([]);
-  // Signature of the previous graph data: skip setState when polling returns identical data
-  // to avoid unnecessary full graph rebuilds (so dragging isn't interrupted every 20s).
-  // Only includes fields that affect rendering.
+  // Signature of the previous graph data: polling skips setState on identical data to avoid
+  // rebuilding the whole graph (so dragging is not jarred by the 20s poll). Only render-affecting fields count.
   const sigRef = React.useRef("");
 
   React.useEffect(() => {
     let cancelled = false;
-    sigRef.current = ""; // Switched task: force refresh on next load
+    sigRef.current = ""; // task switch: force the next refresh
     const load = () => {
       api
         .explorationGraph(taskId)
@@ -29,7 +29,7 @@ export function GraphTab({ taskId }: { taskId: string }) {
             ns.map((n) => [n.id, n.type, n.state, n.priority, n.payload]),
             es.map((e) => [e.src, e.dst, e.rel]),
           ]);
-          if (sig === sigRef.current) return; // No changes → skip rebuild
+          if (sig === sigRef.current) return; // unchanged → do not rebuild
           sigRef.current = sig;
           setNodes(ns);
           setEdges(es);
@@ -39,10 +39,10 @@ export function GraphTab({ taskId }: { taskId: string }) {
         });
     };
     load();
-    const timer = setInterval(load, 20000);
+    const stopPolling = setVisibleInterval(load, 20000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stopPolling();
     };
   }, [taskId]);
 

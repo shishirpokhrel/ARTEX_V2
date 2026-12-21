@@ -41,9 +41,9 @@ async function request<T>(path: string, method = "GET", body?: unknown): Promise
 }
 
 export const sideAPI = {
-  // History must be normalized before returning to the caller: if items is not an array, the consumer's setState updater will throw,
-  // and React defers throwing updater exceptions to the render phase -- by then the caller's catch block can no longer catch it,
-  // and the entire page is taken over by an error boundary.
+  // History must be normalized before reaching callers: once items is not an array, the
+  // consumer's setState updater throws, and React re-throws updater exceptions at render
+  // time — past the caller's catch, so the whole page goes to the error boundary.
   history: async (parent: string, before = 0) => {
     const data = await request<Partial<SideHistory>>(`${parent}/side-questions?before=${before}`);
     return {

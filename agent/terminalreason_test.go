@@ -74,7 +74,7 @@ func TestTerminalTextAbortedNamesCauseAndHangingTool(t *testing.T) {
 		Usage:  llm.Usage{InputTokens: 1200, OutputTokens: 340},
 	}
 	summary, detail := terminalText(ctx, term, trace)
-	if !strings.Contains(summary, AbortKilledByPlanner.Short) || strings.Contains(summary, "\n") {
+	if !strings.Contains(summary, "planner terminated") || strings.Contains(summary, "\n") {
 		t.Fatalf("unexpected summary: %q", summary)
 	}
 	for _, want := range []string{"killed_by_planner", "aborted_tools", "7 turns", "Bash", "no result returned", "1200"} {
@@ -88,7 +88,7 @@ func TestTerminalTextDirectContextCancellationKeepsCause(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(AbortChatStoppedByUser)
 	summary, detail := terminalText(ctx, &harness.Terminal{Err: context.Canceled}, &runTrace{startedAt: time.Now()})
-	if !strings.Contains(summary, AbortChatStoppedByUser.Short) || !strings.Contains(detail, "chat_stopped_by_user") {
+	if !strings.Contains(summary, "user stopped") || !strings.Contains(detail, "chat_stopped_by_user") {
 		t.Fatalf("direct context cancellation lost cause: %q\n%s", summary, detail)
 	}
 	if !strings.Contains(detail, "context_canceled") {
@@ -101,12 +101,12 @@ func TestTerminalTextAbortedPreservesPartialOutput(t *testing.T) {
 	cancel(AbortPausedByUser)
 	summary, detail := terminalText(ctx, &harness.Terminal{
 		Reason: harness.ReasonAbortedStreaming,
-		Text:   "partial answer already generated",
+		Text:   "the half-written answer generated so far",
 	}, &runTrace{startedAt: time.Now()})
-	if !strings.Contains(summary, AbortPausedByUser.Short) {
+	if !strings.Contains(summary, "user paused") {
 		t.Fatalf("abort summary lost cause: %q", summary)
 	}
-	if !strings.Contains(detail, "partial answer already generated") {
+	if !strings.Contains(detail, "the half-written answer generated so far") {
 		t.Fatalf("abort detail lost partial output: %s", detail)
 	}
 }
@@ -126,7 +126,7 @@ func TestTerminalTextCompletedToolNotBlamed(t *testing.T) {
 func TestTerminalTextNonAbortReasons(t *testing.T) {
 	trace := &runTrace{startedAt: time.Now()}
 	summary, _ := terminalText(context.Background(), &harness.Terminal{Reason: harness.ReasonMaxTurns}, trace)
-	if !strings.Contains(summary, "run budget limit") || strings.Contains(summary, "interrupted") {
+	if !strings.Contains(summary, "run budget cap") || strings.Contains(summary, "interrupted") {
 		t.Fatalf("unexpected max_turns summary: %q", summary)
 	}
 	summary, detail := terminalText(context.Background(), &harness.Terminal{
@@ -139,9 +139,9 @@ func TestTerminalTextNonAbortReasons(t *testing.T) {
 
 func TestAbortCausesAreWellFormed(t *testing.T) {
 	all := []*AbortCause{
-		AbortPausedByUser, AbortPausedByOrchestrator, AbortTaskDeleted, AbortPausedOnReload,
+		AbortPausedByUser, AbortPausedByOrchestrator, AbortSandboxUnavailable, AbortTargetUnhealthy, AbortTaskDeleted, AbortPausedOnReload,
 		AbortGoalMet, AbortSettleDrainTimeout, AbortKilledByPlanner, AbortWorkPausedByUser,
-		AbortWorkCancelledByUser, AbortWorkFinished, AbortPausedRaceGuard,
+		AbortWorkCancelledByUser, AbortWorkClaimLost, AbortWorkFinished, AbortPausedRaceGuard,
 		AbortChatStoppedByUser, AbortChatPausedWithTask, AbortChatTurnFinished,
 		AbortShutdown, AbortRunHardTimeout,
 	}
@@ -150,7 +150,7 @@ func TestAbortCausesAreWellFormed(t *testing.T) {
 		switch {
 		case abort.Code == "" || seen[abort.Code]:
 			t.Errorf("missing or duplicate code: %q", abort.Code)
-		case abort.Short == "" || utf8.RuneCountInString(abort.Short) > 80:
+		case abort.Short == "" || utf8.RuneCountInString(abort.Short) > 40:
 			t.Errorf("%s has invalid short text: %q", abort.Code, abort.Short)
 		case utf8.RuneCountInString(abort.Text) <= utf8.RuneCountInString(abort.Short):
 			t.Errorf("%s detail must be longer than short text", abort.Code)
@@ -160,7 +160,7 @@ func TestAbortCausesAreWellFormed(t *testing.T) {
 }
 
 func TestFirstLineCapsByRuneNotByte(t *testing.T) {
-	if got := firstLine(strings.Repeat("恢复", 10), 5); got != "恢复恢复恢…" {
+	if got := firstLine(strings.Repeat("αβ", 10), 5); got != "αβαβα…" {
 		t.Fatalf("firstLine split a Unicode character: %q", got)
 	}
 	if got := firstLine("head\ntail", 100); got != "head" {

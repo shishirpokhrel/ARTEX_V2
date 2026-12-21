@@ -3,7 +3,8 @@
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "radix-ui"
 
-import { cn, radixOverlayWasOpenAtPointerDown } from "@/lib/utils"
+import { cn, preventDismissUnlessOverlayClick } from "@/lib/utils"
+import { t } from "@/i18n"
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
 
@@ -61,21 +62,14 @@ function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         data-slot="dialog-content"
-        // Only close the dialog when clicking the overlay (dimmed backdrop) itself
-        // and no Radix popup layer (e.g., Select dropdown) is currently open.
-        // Block all other "outside interactions" (Esc and top-right ✕ still close):
-        //  · Clicking an option inside a popup → target is not the overlay → block;
-        //  · Clicking outside/on overlay to dismiss an open popup → popup is open → block (dismiss popup only, keep dialog open);
-        //  · Focus shift when a popup closes misread by Radix as focus outside → target is not the overlay → block.
-        // (onInteractOutside fires on both pointer and focus paths.) Callers may still append logic.
+        // Close only on an overlay click with no popover open (see lib/utils.ts). Callers can still append their own logic.
         onInteractOutside={(e) => {
-          const target = e.detail.originalEvent.target as Element | null
-          const onOverlay = !!target?.closest?.("[data-slot='dialog-overlay']")
-          if (!onOverlay || radixOverlayWasOpenAtPointerDown()) e.preventDefault()
+          preventDismissUnlessOverlayClick(e, "dialog-overlay")
           onInteractOutside?.(e)
         }}
         className={cn(
           "fixed top-1/2 left-1/2 z-50 grid max-h-[90dvh] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10 duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          showCloseButton && "[&_[data-slot=dialog-title]]:pe-8",
           className
         )}
         {...props}
@@ -85,12 +79,12 @@ function DialogContent({
           <DialogPrimitive.Close data-slot="dialog-close" asChild>
             <Button
               variant="ghost"
-              className="absolute top-2 right-2"
+              className="absolute top-2 end-2"
               size="icon-sm"
             >
               <XIcon
               />
-              <span className="sr-only">Close</span>
+              <span className="sr-only">{t("Close")}</span>
             </Button>
           </DialogPrimitive.Close>
         )}
@@ -129,7 +123,7 @@ function DialogFooter({
       {children}
       {showCloseButton && (
         <DialogPrimitive.Close asChild>
-          <Button variant="outline">Close</Button>
+          <Button variant="outline">{t("Close")}</Button>
         </DialogPrimitive.Close>
       )}
     </div>
@@ -144,7 +138,7 @@ function DialogTitle({
     <DialogPrimitive.Title
       data-slot="dialog-title"
       className={cn(
-        "font-heading text-base leading-none font-medium",
+        "font-heading text-base leading-none font-medium wrap-anywhere",
         className
       )}
       {...props}

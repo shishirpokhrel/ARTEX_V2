@@ -1,6 +1,9 @@
 "use client";
 
+import { Suspense, useEffect } from "react";
+
 import Link from "next/link";
+import { usePathname, useSearchParams } from "next/navigation";
 
 import { useShallow } from "zustand/react/shallow";
 
@@ -12,18 +15,35 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
+  useSidebar,
 } from "@/components/ui/sidebar";
 import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
+import { CompanySwitcher } from "./company-switcher";
 import { NavMain } from "./nav-main";
 import { NavUser } from "./nav-user";
-import { SidebarSupportCard } from "./sidebar-support-card";
 
+// Reading search parameters needs a Suspense boundary during static export.
+export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
+  return (
+    <Suspense fallback={null}>
+      <AppSidebarInner {...props} />
+    </Suspense>
+  );
+}
 
-export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
+function AppSidebarInner(props: React.ComponentProps<typeof Sidebar>) {
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const { setOpenMobile } = useSidebar();
+  // The shared layout keeps the sheet mounted even when only the conversation changes.
+  useEffect(() => {
+    if (pathname && searchParams) setOpenMobile(false);
+  }, [pathname, searchParams, setOpenMobile]);
+
   const currentUser = useCurrentUser();
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((s) => ({
@@ -44,12 +64,16 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
             <SidebarMenuButton asChild>
               <Link prefetch={false} href="/function/tasks">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src="/logo.png" alt="ARTEX" width={40} height={40} className="shrink-0" />
+                <picture className="contents">
+                  <source srcSet="/logo.webp" type="image/webp" />
+                  <img src="/logo.png" alt="ARTEX" width={40} height={40} className="shrink-0" />
+                </picture>
                 <span className="font-semibold text-base">{APP_CONFIG.name}</span>
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>
+        <CompanySwitcher />
       </SidebarHeader>
       <SidebarContent>
         <NavMain items={sidebarItems} />

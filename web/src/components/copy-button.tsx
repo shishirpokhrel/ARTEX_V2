@@ -6,12 +6,13 @@ import { CheckIcon, CopyIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { t } from "@/i18n";
 import { cn, copyText } from "@/lib/utils";
 
 type CopyButtonProps = {
-  // Text to copy; button is disabled when empty.
+  // text to copy; empty disables the button.
   text: string | null | undefined;
-  // Toast message after copying succeeds; defaults to "Copied".
+  // toast message shown after a successful copy, defaults to "Copied".
   successMessage?: string;
   label?: React.ReactNode;
   size?: React.ComponentProps<typeof Button>["size"];
@@ -19,48 +20,46 @@ type CopyButtonProps = {
   className?: string;
 };
 
-// CopyButton is a unified "Copy to clipboard" button with built-in success/error
-// feedback and automatic fallback in insecure HTTP contexts (see copyText).
+// CopyButton is the shared "copy to clipboard" button: built-in success/failure feedback, and in non-secure HTTP
+// contexts it degrades automatically (see copyText).
 export function CopyButton({
   text,
-  successMessage = "Copied",
-  label = "Copy",
+  successMessage = t("Copied"),
+  label = t("Copy"),
   size = "sm",
   variant = "outline",
   className,
 }: CopyButtonProps) {
-  const [copied, setCopied] = React.useState(false);
+  const [copiedText, setCopiedText] = React.useState<string | null>(null);
+  const attempt = React.useRef(0);
   const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   React.useEffect(() => {
     return () => {
+      attempt.current++;
       if (timer.current) clearTimeout(timer.current);
     };
   }, []);
 
   async function handleCopy() {
     if (!text) return;
+    const id = ++attempt.current;
     const ok = await copyText(text);
+    // A slower clipboard write must not replace feedback from a newer click.
+    if (id !== attempt.current) return;
+    if (timer.current) clearTimeout(timer.current);
+    setCopiedText(ok ? text : null);
     if (ok) {
-      setCopied(true);
       toast.success(successMessage);
-      if (timer.current) clearTimeout(timer.current);
-      timer.current = setTimeout(() => setCopied(false), 1500);
+      timer.current = setTimeout(() => setCopiedText(null), 1500);
     } else {
-      toast.error("Copy failed. Please select and copy the text manually.");
+      toast.error(t("Copy failed; select the text manually to copy"));
     }
   }
 
   return (
-    <Button
-      type="button"
-      size={size}
-      variant={variant}
-      className={cn(className)}
-      disabled={!text}
-      onClick={handleCopy}
-    >
-      {copied ? <CheckIcon /> : <CopyIcon />}
+    <Button type="button" size={size} variant={variant} className={cn(className)} disabled={!text} onClick={handleCopy}>
+      {copiedText !== null && copiedText === text ? <CheckIcon /> : <CopyIcon />}
       {label}
     </Button>
   );

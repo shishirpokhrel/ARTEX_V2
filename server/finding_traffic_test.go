@@ -14,14 +14,18 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/evidence"
+	"github.com/Autumn-27/artex/evidence/exportverify"
 	"github.com/Autumn-27/artex/traffic"
 )
 
 func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(string, string, string) *httptest.ResponseRecorder) {
 	t.Helper()
+	skipWithoutDSN(t)
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +40,11 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 		t.Fatal(err)
 	}
 	tid, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tid); m.pg.DeleteTask(tid) })
+	t.Cleanup(func() {
+		_, _ = m.pg.DeleteFindingsByTask(tid)
+		_, _ = m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tid)
+		_ = m.pg.DeleteTask(tid)
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
@@ -65,9 +73,25 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	return s, f, request
 }
 
-func seedServerEvidenceFlow(t *testing.T, s *Server, id string, body []byte) {
+func findingTaskID(t *testing.T, s *Server, findingID int64) int64 {
 	t.Helper()
-	_, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,1,'evidence.local','POST','/','http://evidence.local/',200,'application/octet-stream',0,?,'')`, id, len(body))
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f == nil || f.TaskID == nil {
+		t.Fatalf("finding %d has no owning task", findingID)
+	}
+	return *f.TaskID
+}
+
+func seedServerEvidenceFlow(t *testing.T, s *Server, taskID int64, id string, body []byte) {
+	t.Helper()
+	task := ""
+	if taskID > 0 {
+		task = strconv.FormatInt(taskID, 10)
+	}
+	_, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id) VALUES(?,1,'evidence.local','POST','/','http://evidence.local/',200,'application/octet-stream',0,?,'',?)`, id, len(body), task)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +168,7 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	s, f, req := trafficEvidenceServer(t)
 	body := bytes.Repeat([]byte{0, 255, 65, 66}, 5000)
 	for _, id := range []string{"a", "b", "c"} {
-		seedServerEvidenceFlow(t, s, id, body)
+		seedServerEvidenceFlow(t, s, findingTaskID(t, s, f.FindingID), id, body)
 	}
 	base := fmt.Sprintf("/api/exploration/findings/%d/traffic", f.FindingID)
 	w := req("POST", base, `{"traffic_refs":[{"traffic_id":"a","role":"baseline"},{"traffic_id":"b","role":"proof","note":"proof note"},{"traffic_id":"c"}]}`)
@@ -170,6 +194,11 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	}
 	if w = req("GET", fmt.Sprintf("%s/%d", base, first), ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"binary":true`) {
 		t.Fatal(w.Code, w.Body)
+	}
+	// The viewer reads the heads in clear; the table stores them sealed.
+	var rawHead string
+	if err := s.m.pg.QueryRow(`SELECT req_head FROM traffic_evidence_snapshots WHERE id=$1`, list.Bindings[0].SnapshotID).Scan(&rawHead); err != nil || !strings.HasPrefix(rawHead, "enc:v1:") || !strings.Contains(w.Body.String(), `"req_head":"POST / HTTP/1.1"`) {
+		t.Fatalf("head at rest %q (%v), viewer %s", rawHead, err, w.Body)
 	}
 	if w = req("GET", fmt.Sprintf("%s/%d/body?side=response&offset=20001", base, first), ""); w.Code != 422 {
 		t.Fatal(w.Code, w.Body)
@@ -230,8 +259,16 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	if binaries != 3 || !linked {
 		t.Fatalf("missing attachments/links: %d %v", binaries, linked)
 	}
+	// The offline verifier accepts what the database-backed export produced.
+	exported := filepath.Join(t.TempDir(), "findings.zip")
+	if err = os.WriteFile(exported, w.Body.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := exportverify.VerifyFile(exported, "", exportverify.DefaultLimits()); res.Outcome != exportverify.OutcomePass || res.BindingsChecked != 3 {
+		t.Fatalf("offline verification of the export: %+v", res)
+	}
 	// Reports can use snapshots with capture stopped and original rows gone.
-	result, err := s.toolGetFindingTraffic().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
+	result, err := s.toolGetFindingTraffic().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: findingTaskID(t, s, f.FindingID)}), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
 	if err != nil || !strings.Contains(result.Flatten(), "proof note") {
 		t.Fatal(result, err)
 	}
@@ -251,7 +288,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	ctx := context.Background()
 	s.ctx = ctx
 	body := []byte("evidence without original traffic\x00\xff")
-	seedServerEvidenceFlow(t, s, "original", body)
+	seedServerEvidenceFlow(t, s, findingTaskID(t, s, f.FindingID), "original", body)
 	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "original", Role: "proof", Note: "keep note"}})
 	if err != nil {
 		t.Fatal(err)
@@ -267,10 +304,12 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	}
 	sid, _ := strconv.ParseInt(sharedTask.ID, 10, 64)
 	defer s.m.pg.DeleteTask(sid)
-	shared, err := s.evidenceStore().Record(ctx, db.RecordFindingInput{TaskID: sid, ExplorationID: sharedTask.ExpID, Summary: "shared", Severity: "low"}, []db.TrafficRef{{TrafficID: "original"}})
+	seedServerEvidenceFlow(t, s, sid, "shared-original", body)
+	shared, err := s.evidenceStore().Record(ctx, db.RecordFindingInput{TaskID: sid, ExplorationID: sharedTask.ExpID, Summary: "shared", Severity: "low"}, []db.TrafficRef{{TrafficID: "shared-original"}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.m.pg.DeleteFinding(shared.FindingID)
 	if _, err = s.m.traffic.DeleteHost("evidence.local"); err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +391,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	}
 	// The read tool enforces task visibility too.
 	result, err := s.toolGetFindingTraffic().Call(agent.WithRunInfo(ctx, agent.RunInfo{TaskID: sid}), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
-	if err != nil || !result.IsError {
+	if err != nil || !strings.Contains(result.Flatten(), "cannot read") {
 		t.Fatal(result, err)
 	}
 }
@@ -389,8 +428,8 @@ func TestFindingTrafficFailedReportDoesNotTrigger(t *testing.T) {
 func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 	s, f, req := trafficEvidenceServer(t)
 	ctx := context.Background()
-	text := strings.Repeat("中文证据🙂", 2000)
-	seedServerEvidenceFlow(t, s, "unicode", []byte(text))
+	text := strings.Repeat("multibyte evidence🙂", 2000)
+	seedServerEvidenceFlow(t, s, findingTaskID(t, s, f.FindingID), "unicode", []byte(text))
 	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "unicode"}})
 	if err != nil {
 		t.Fatal(err)
@@ -453,7 +492,7 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 	if _, err = s.m.traffic.DeleteHost("evidence.local"); err != nil {
 		t.Fatal(err)
 	}
-	result, err := s.toolUpdateFindingReport().Call(ctx, json.RawMessage(fmt.Sprintf(`{"finding_id":%d,"evidence_version":1,"report":"## Evidence Report\n\nEvidence #%d: verified complete request and response"}`, f.NodeID, list.Bindings[0].ID)), nil)
+	result, err := s.toolUpdateFindingReport().Call(findingTaskContext(t, s, f.NodeID), json.RawMessage(fmt.Sprintf(`{"finding_id":%d,"evidence_version":1,"report":"## Evidence report\n\nEvidence #%d: verified the full request/response"}`, f.NodeID, list.Bindings[0].ID)), nil)
 	if err != nil || result.IsError {
 		t.Fatal(result, err)
 	}
@@ -472,5 +511,63 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 		if !strings.Contains(w.Body.String(), fmt.Sprint(list.Bindings[0].ID)) {
 			t.Fatal("export omitted evidence ID", format)
 		}
+	}
+}
+
+func TestFindingsZipLongNonASCIINameStaysUTF8(t *testing.T) {
+	f := &db.DBFinding{ID: 7, Severity: "high", Name: strings.Repeat("跨站脚本", 12)}
+	var buf bytes.Buffer
+	if err := writeFindingsEvidenceZip(&buf, []*db.DBFinding{f}, t.TempDir(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := archive.File[0]
+	if entry.NonUTF8 || !utf8.ValidString(entry.Name) || !strings.HasPrefix(entry.Name, "high_跨站脚本") || !strings.HasSuffix(entry.Name, ".md") {
+		t.Fatalf("entry name %q (NonUTF8=%v)", entry.Name, entry.NonUTF8)
+	}
+}
+
+func TestScopedFindingRecorderTrafficScopeForTask(t *testing.T) {
+	tr, err := traffic.Open(filepath.Join(t.TempDir(), "traffic"), ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	const exID = "1700000000-0777"
+	reqHead := "POST /reset/TopSecretToken99 HTTP/1.1\r\nHost: app.example.test\r\nCookie: sid=SECRET_COOKIE_777\r\nAuthorization: Bearer SECRET_BEARER_888\r\n\r\n"
+	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id) VALUES(?,1,'app.example.test','POST','/reset/TopSecretToken99','https://app.example.test/reset/TopSecretToken99',403,'application/json',0,0,'','42')`, exID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,req_body,resp_body) VALUES(?,?,'HTTP/1.1 403 Forbidden','','')`, exID, reqHead); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := scopedFindingRecorder{Store: evidence.New(nil, tr, filepath.Join(t.TempDir(), "evidence"))}
+	sc, found, err := rec.TrafficScopeForTask(context.Background(), 42, exID)
+	if err != nil || !found {
+		t.Fatalf("TrafficScopeForTask(42) = (%+v, %v, %v), want found", sc, found, err)
+	}
+	if !strings.HasPrefix(sc.Principal, "auth:") || sc.Method != "POST" || sc.Status != 403 || sc.Host != "app.example.test" {
+		t.Fatalf("unexpected scope: %+v", sc)
+	}
+	if strings.Contains(sc.RouteTemplate, "TopSecretToken99") || !strings.Contains(sc.RouteTemplate, "[redacted]") {
+		t.Fatalf("secret path segment leaked: %q", sc.RouteTemplate)
+	}
+	for _, s := range []string{sc.Label(), sc.Principal, sc.Host, sc.RouteTemplate} {
+		for _, sec := range []string{"SECRET_COOKIE_777", "SECRET_BEARER_888", "TopSecretToken99"} {
+			if strings.Contains(s, sec) {
+				t.Fatalf("secret %q leaked in %q", sec, s)
+			}
+		}
+	}
+
+	// Foreign task must be rejected.
+	_, foundOther, err := rec.TrafficScopeForTask(context.Background(), 99, exID)
+	if err != nil || foundOther {
+		t.Fatalf("foreign task lookup = (%v, %v), want (false, nil)", foundOther, err)
 	}
 }

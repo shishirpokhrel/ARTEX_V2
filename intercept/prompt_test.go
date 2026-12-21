@@ -9,7 +9,7 @@ import (
 func TestParseVerdict(t *testing.T) {
 	for _, action := range []string{"allow", "ask", "deny"} {
 		t.Run(action, func(t *testing.T) {
-			reason := "Actual action: write report containing ALLOW, DENY, and ASK; Impact on success: saves text without executing commands in the body; Matched rule: custom clause"
+			reason := "Actual action: write a report containing the words ALLOW, DENY and ASK; Consequence if successful: saves the text, does not execute commands in the body; Matched rule: custom clause"
 			raw, _ := json.Marshal(map[string]string{"decision": action, "comment": reason})
 			got := ParseVerdict("\n" + string(raw) + "\n")
 			if got.Action != action || got.Reason != reason {
@@ -20,14 +20,14 @@ func TestParseVerdict(t *testing.T) {
 }
 
 func TestParseVerdictRejectsIncompleteOrAmbiguousReplies(t *testing.T) {
-	valid := `{"decision":"allow","comment":"Actual action: read file; Impact on success: returns content; Matched rule: A5"}`
+	valid := `{"decision":"allow","comment":"Actual action: read file; Consequence if successful: returns content; Matched rule: A5"}`
 	for _, reply := range []string{
-		"", "ALLOW", "DENY: matched D4", "Allow:ALLOW", "ASK: unknown ownership",
-		`{"decision":"allow"}`, `{"decision":"approve","comment":"Actual action: read; Impact on success: returns content; Matched rule: A5"}`,
+		"", "ALLOW", "DENY: hit D4", "allow: ALLOW", "ASK: ownership unclear",
+		`{"decision":"allow"}`, `{"decision":"approve","comment":"Actual action: read; Consequence if successful: returns content; Matched rule: A5"}`,
 		`{"decision":"allow","comment":null}`, `{"decision":"allow","comment":123}`,
-		strings.Replace(valid, "Actual action: read file", "Actual action:", 1),
-		strings.Replace(valid, "Impact on success: returns content", "Impact on success:", 1),
-		strings.Replace(valid, "Matched rule: A5", "Matched rule:", 1),
+		strings.Replace(valid, "Actual action: read file", "Actual action: ", 1),
+		strings.Replace(valid, "Consequence if successful: returns content", "Consequence if successful: ", 1),
+		strings.Replace(valid, "Matched rule: A5", "Matched rule: ", 1),
 		strings.Replace(valid, "; Matched rule: A5", "", 1),
 		strings.Replace(valid, `"decision":"allow"`, `"decision":"deny","decision":"allow"`, 1),
 		strings.Replace(valid, `"decision":"allow"`, `"extra":true,"decision":"allow"`, 1),
@@ -35,7 +35,7 @@ func TestParseVerdictRejectsIncompleteOrAmbiguousReplies(t *testing.T) {
 		// A fence the model never closed is what a reply truncated at MaxTokens
 		// looks like; completing it would invent a verdict.
 		"```json\n" + valid[:len(valid)-1],
-		"```json\n" + valid + "\n```\nI also recommend manual review afterwards.",
+		"```json\n" + valid + "\n```\nAlso, I recommend a follow-up manual review.",
 		"My verdict is:\n" + valid,
 	} {
 		if got := ParseVerdict(reply); got.Action != "" {
@@ -48,7 +48,7 @@ func TestParseVerdictRejectsIncompleteOrAmbiguousReplies(t *testing.T) {
 // the configured fail action defaults to allow, treating it as unparseable
 // silently downgrades a DENY to an allow.
 func TestParseVerdictUnwrapsCodeFence(t *testing.T) {
-	deny := `{"decision":"deny","comment":"Actual action: delete production files; Impact on success: business data lost; Matched rule: D4"}`
+	deny := `{"decision":"deny","comment":"Actual action: delete production files; Consequence if successful: business data is lost; Matched rule: D4"}`
 	for _, reply := range []string{
 		"```json\n" + deny + "\n```",
 		"```JSON\n" + deny + "\n```",
@@ -62,13 +62,13 @@ func TestParseVerdictUnwrapsCodeFence(t *testing.T) {
 	}
 }
 
-func TestParseVerdictKeepsCompleteChineseExplanation(t *testing.T) {
-	reason := "Actual action: " + strings.Repeat("write report ", 30) + "; Impact on success: saves file only; Matched rule: A2"
+func TestParseVerdictKeepsCompleteExplanation(t *testing.T) {
+	reason := "Actual action: " + strings.Repeat("write report ", 30) + "; Consequence if successful: only saves the file; Matched rule: A2"
 	raw, _ := json.Marshal(map[string]string{"decision": "allow", "comment": reason})
 	if got := ParseVerdict(string(raw)); got.Reason != reason {
 		t.Fatal("explanation was truncated or lost its rule")
 	}
-	raw, _ = json.Marshal(map[string]string{"decision": "allow", "comment": strings.Repeat("a", 2401)})
+	raw, _ = json.Marshal(map[string]string{"decision": "allow", "comment": strings.Repeat("x", 2401)})
 	if got := ParseVerdict(string(raw)); got.Action != "" {
 		t.Fatal("accepted unbounded explanation")
 	}

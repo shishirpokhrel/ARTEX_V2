@@ -9,46 +9,50 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"time"
 )
 
-// dingTalkChannel implements the DingTalk custom robot adapter.
+// dingTalkChannel implements the DingTalk custom bot.
 //
-// Platform behavior driving these design choices:
-//   - Rate limit is 20 messages/minute per bot; excess messages may be silently dropped
-//     (still returning HTTP 200), so throttling must happen client-side (see DefaultRatePerMin).
-//   - Security options (pick at least one): signature / custom keywords / IP allowlist.
-//     Signing is the only option independent of message content, so we support signing
-//     (as well as bare webhooks with none enabled).
-//   - Both success and failure return HTTP 200 and use errcode in the JSON body;
-//     ignoring errcode would misreport failed deliveries as succeeded.
+// Platform traits (which drive the implementation choices here):
+//   - A single bot is rate-limited to 20 messages/minute; overruns are silently
+//     dropped (HTTP may still be 200), so rate limiting must happen client-side,
+//     see DefaultRatePerMin.
+//   - Three security options, pick one: signing / custom keywords / IP allowlist.
+//     Signing is the only scheme independent of message content, so only signing
+//     is supported (a bare webhook with none of the three enabled also works).
+//   - Success and failure both return HTTP 200, distinguished by the errcode in
+//     the body — not checking errcode would record failed deliveries as successful.
 type dingTalkChannel struct{}
 
 func (dingTalkChannel) Kind() string { return KindDingTalk }
 
 func (dingTalkChannel) DefaultRatePerMin() int { return 20 }
 
-// DingTalk's webhook URL embeds access_token and is itself a credential, so mask both.
+// The DingTalk Webhook address carries an access_token and is itself a
+// credential, so it is masked as a whole.
 func (dingTalkChannel) SecretKeys() []string { return []string{"webhook", "secret"} }
 
-// The destination is the DingTalk webhook URL; changing it requires re-specifying the signing secret.
+// The destination is the DingTalk Webhook address itself; changing the address
+// must also re-affirm the signing secret for the new address.
 func (dingTalkChannel) DestinationKeys() []string { return []string{"webhook"} }
 
 func (dingTalkChannel) Validate(cfg map[string]any) error {
 	hook := cfgString(cfg, "webhook")
 	if hook == "" {
-		return errors.New("Webhook URL is required")
+		return errors.New("missing Webhook address")
 	}
 	if err := validateHTTPURL(hook); err != nil {
-		return fmt.Errorf("invalid Webhook URL: %w", err)
+		return fmt.Errorf("invalid Webhook address: %w", err)
 	}
 	return nil
 }
 
-// Send delivers a message. Uses ActionCard (with a button) for single items with a detail URL;
-// otherwise sends a markdown message.
+// Send delivers one message. With a backlink and a single item it uses
+// ActionCard (with a button); otherwise markdown.
 func (c dingTalkChannel) Send(ctx context.Context, cfg map[string]any, m Message) (int, error) {
 	hook := cfgString(cfg, "webhook")
 	if err := c.Validate(cfg); err != nil {
@@ -60,7 +64,8 @@ func (c dingTalkChannel) Send(ctx context.Context, cfg map[string]any, m Message
 	}
 
 	title := markdownTitle(m)
-	// DingTalk markdown has no documented hard byte limit, so enforce a cap to guard against bloated evidence fields.
+	// DingTalk markdown bodies have no explicit byte limit, but still cap
+	// defensively so evidence fields cannot balloon abnormally.
 	text, kept := markdownBody(m, 20000)
 
 	var payload any
@@ -71,7 +76,7 @@ func (c dingTalkChannel) Send(ctx context.Context, cfg map[string]any, m Message
 				"title":          title,
 				"text":           text,
 				"btnOrientation": "0",
-				"singleTitle":    "View Details",
+				"singleTitle":    "View details",
 				"singleURL":      m.Items[0].DetailURL,
 			},
 		}
@@ -86,7 +91,7 @@ func (c dingTalkChannel) Send(ctx context.Context, cfg map[string]any, m Message
 	if err != nil {
 		return 0, err
 	}
-	// DingTalk embeds business errors inside HTTP 200 responses.
+	// DingTalk hides business errors inside 200 responses.
 	var res struct {
 		ErrCode int    `json:"errcode"`
 		ErrMsg  string `json:"errmsg"`
@@ -95,18 +100,20 @@ func (c dingTalkChannel) Send(ctx context.Context, cfg map[string]any, m Message
 		return 0, fmt.Errorf("failed to parse DingTalk response: %w (%s)", err, snippet(raw))
 	}
 	if res.ErrCode != 0 {
-		// 301000 is signature verification failure, 310000 is keyword mismatch--both are
-		// configuration errors that retrying will never fix.
+		// 301000 is signature verification failure, 310000 is keyword mismatch —
+		// both are configuration errors that retries cannot fix.
 		return 0, Permanent(fmt.Errorf("DingTalk returned error %d: %s", res.ErrCode, res.ErrMsg))
 	}
 	return kept, nil
 }
 
-// dingTalkSignedURL appends timestamp and sign query parameters per DingTalk's signing spec.
+// dingTalkSignedURL appends the timestamp and sign parameters to the webhook per
+// the official signing rule.
 //
-// Spec: stringToSign = timestamp + "\n" + secret; HMAC-SHA256 key is also secret;
-// base64-encode and URL-encode the result. timestamp is in milliseconds.
-// When secret is empty, returns hook unchanged to support unsigned bots.
+// Rule: string-to-sign = timestamp + "\n" + secret, HMAC-SHA256 keyed **with the
+// secret itself**, result base64-encoded then URL-encoded. timestamp is in
+// milliseconds. An empty secret returns the hook unchanged, to support bots
+// without signing enabled.
 func dingTalkSignedURL(hook, secret string, now time.Time) (string, error) {
 	if secret == "" {
 		return hook, nil
@@ -118,8 +125,8 @@ func dingTalkSignedURL(hook, secret string, now time.Time) (string, error) {
 
 	u, err := url.Parse(hook)
 	if err != nil {
-		// Do not pass err through: url.Parse error text includes the full URL (with access_token).
-		return "", fmt.Errorf("failed to parse Webhook URL: %s", redactRequestTarget(hook))
+		// Do not pass err through: url.Parse's error text carries the full address (with access_token).
+		return "", fmt.Errorf("failed to parse Webhook address: %s", redactRequestTarget(hook))
 	}
 	q := u.Query()
 	q.Set("timestamp", ts)
@@ -128,37 +135,48 @@ func dingTalkSignedURL(hook, secret string, now time.Time) (string, error) {
 	return u.String(), nil
 }
 
-// validateHTTPURL verifies that the URL is parseable, uses a supported scheme,
-// and checks literal IP destinations against internal-network blocks.
+// validateHTTPURL checks that the address is usable and the scheme is supported,
+// and applies an internal-network check to literal-IP targets.
 //
-// Two important details:
+// Two subtleties:
 //
-//  1. Error messages must be redacted. url.Parse returns *url.Error whose Error()
-//     includes the full raw URL, which for these channels embeds credentials
-//     (DingTalk access_token, WeCom key, Telegram bot token, Feishu hook id).
-//     Returning err directly would leak secrets into test-endpoint 400 responses,
-//     persisted delivery last_error records, server logs, and delivery history APIs.
+//  1. **Error messages must be redacted**. url.Parse returns a *url.Error whose
+//     Error() carries the **full original address**, and these platforms'
+//     addresses embed credentials (DingTalk access_token, WeCom key, Telegram
+//     bot token, Feishu hook id). This once did a plain `return err`, so the
+//     "invalid address format" error carried the credential out — into the test
+//     endpoint's 400 responses, the per-delivery last_error persisted to the DB,
+//     server logs, and the delivery-history API.
 //
-//  2. Literal IPs are checked immediately, while hostnames are checked at dial time
-//     (blockInternalDial is the final enforcement point and covers DNS rebinding).
-//     Checking literal IPs here gives immediate feedback on save rather than failing
-//     only on the first delivery.
+//  2. **Literal IPs are checked against internal ranges directly**, while domains
+//     are left to the dial phase (blockInternalDial is the final enforcement
+//     point and also covers DNS rebinding). Doing it once here gives feedback at
+//     config-save time instead of at the first failed delivery.
 //
-// Restricting schemes is defensive: schemes like file:// or gopher:// can cause
-// unexpected http.Client behavior (already blocked by scheme checks, with no reason to allow).
+// Restricting schemes is defensive: file:///gopher:// and friends would make
+// http.Client behave unexpectedly (already blocked by the scheme check, but
+// there is no reason to leave that surface open).
 func validateHTTPURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("unable to parse URL (%s)", redactRequestTarget(raw))
+		return fmt.Errorf("address cannot be parsed (%s)", redactRequestTarget(raw))
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("only http/https are supported, got %q", u.Scheme)
 	}
 	if u.Host == "" {
-		return errors.New("hostname is required")
+		return errors.New("missing host name")
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil && isBlockedDialIP(ip) && !allowLocalTargets() {
-		return fmt.Errorf("refusing to deliver to loopback/link-local address %s (set %s=1 if local delivery is intentional)", ip, AllowLocalTargetsEnv)
+	if _, err := netip.ParseAddr(u.Hostname()); err == nil {
+		port := u.Port()
+		if port == "" {
+			port = "443"
+			if u.Scheme == "http" {
+				port = "80"
+			}
+		}
+		endpoint := net.JoinHostPort(u.Hostname(), port)
+		return checkDeliveryDial(endpoint, endpoint)
 	}
 	return nil
 }

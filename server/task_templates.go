@@ -122,7 +122,7 @@ func (s *Server) pgCreateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	rules, err := buildTaskInterceptRules(req.InterceptRules)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid intercept/allow rules: "+err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid intercept/allow rule: "+err.Error())
 		return
 	}
 	template, err := pg.CreateTaskTemplate(db.TaskTemplateInput{
@@ -161,7 +161,7 @@ func (s *Server) pgUpdateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 	_, catPresent := present["category_id"]
 	_, rulesPresent := present["intercept_rules"]
 	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent {
-		writeErr(w, http.StatusBadRequest, "at least one of name, description, goal, category_id, or intercept_rules must be provided")
+		writeErr(w, http.StatusBadRequest, "at least one of name, description, goal, category_id, or intercept_rules is required")
 		return
 	}
 	patch := db.TaskTemplatePatch{Name: req.Name, Description: req.Description, Goal: req.Goal}

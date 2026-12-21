@@ -2,13 +2,74 @@ package server
 
 import (
 	"context"
+	"iter"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 )
 
-// Detection and continuation nudging for empty turns (thinking only, no text or tool calls); see steerHooks.Stop.
+// stopReasonProvider ends a streamed call with the given stop reason and no
+// content, the shape of a provider refusal before any output.
+type stopReasonProvider struct{ stop string }
+
+func (p stopReasonProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if !yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 41}}, nil) {
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: p.stop}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func (p stopReasonProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{Role: llm.RoleAssistant}, p.stop, llm.Usage{}, nil
+}
+
+// runCtxAfter returns a run context whose latest recorded model call ended with stop.
+func runCtxAfter(t *testing.T, stop string) context.Context {
+	t.Helper()
+	ctx := agent.WithStopTracker(context.Background())
+	rec := llmrec.Wrap(stopReasonProvider{stop: stop}, nil, "model", "profile", "", "", func() bool { return false })
+	for _, err := range rec.Stream(ctx, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ctx
+}
+
+// A provider refusal leaves an assistant turn with no text and no tools, the same
+// shape as an idle turn, but rerunning it only sends the same conversation to be
+// refused again.
+func TestSteerHooksStopDoesNotRerunProviderRefusal(t *testing.T) {
+	refused := []llm.Message{llm.UserText("start"), {Role: llm.RoleAssistant}}
+	for _, stop := range []string{"refusal", "content_filter"} {
+		h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges, label: "worker-1 · #1"}
+		prevent, blocking, _ := h.Stop(runCtxAfter(t, stop), refused)
+		if prevent || blocking != nil {
+			t.Fatalf("%s: refusal was rerun: prevent=%v blocking=%v", stop, prevent, blocking)
+		}
+		if n := h.nudges.Load(); n != 0 {
+			t.Fatalf("%s: refusal consumed the idle-turn quota: %d", stop, n)
+		}
+	}
+
+	// Control: the same empty turn after an ordinary end of turn is still nudged.
+	h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges, label: "worker-1 · #1"}
+	if _, blocking, _ := h.Stop(runCtxAfter(t, "end_turn"), refused); len(blocking) != 1 || blocking[0] != emptyTurnNudge {
+		t.Fatalf("idle turn after end_turn not nudged: %v", blocking)
+	}
+}
+
+// Identifying and nudging empty turns (thinking only, no text, no tools); see steerHooks.Stop.
 
 func assistantThinking(text string) llm.Message {
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
@@ -26,24 +87,25 @@ func TestIsThinkingOnlyTurn(t *testing.T) {
 		msgs []llm.Message
 		want bool
 	}{
-		{"thinking_only", []llm.Message{llm.UserText("start"), assistantThinking("thinking")}, true},
-		{"thinking_and_tool", []llm.Message{llm.UserText("start"), toolUse}, false},
-		{"thinking_and_text", []llm.Message{assistantThinking("thinking"), {
+		{"thinking only", []llm.Message{llm.UserText("start"), assistantThinking("thinking")}, true},
+		{"thinking+tool", []llm.Message{llm.UserText("start"), toolUse}, false},
+		{"thinking+text", []llm.Message{assistantThinking("thinking"), {
 			Role:    llm.RoleAssistant,
 			Content: []llm.ContentBlock{{Type: llm.BlockThinking, Thinking: "x"}, llm.TextBlock("conclusion")},
 		}}, false},
-		{"whitespace_only_text", []llm.Message{{
+		{"text with only whitespace", []llm.Message{{
 			Role:    llm.RoleAssistant,
 			Content: []llm.ContentBlock{{Type: llm.BlockThinking, Thinking: "x"}, llm.TextBlock("  \n ")},
 		}}, true},
-		{"completely_empty_assistant_turn", []llm.Message{{Role: llm.RoleAssistant}}, true},
-		// Tool results have the user role; detection must scan back to the preceding assistant message rather than misclassifying.
-		{"last_message_is_tool_result", []llm.Message{toolUse, {
+		{"completely empty assistant turn", []llm.Message{{Role: llm.RoleAssistant}}, true},
+		// Tool results have the user role; the check must walk back to the assistant message
+		// before it instead of misjudging the nearest message.
+		{"last message is a tool result", []llm.Message{toolUse, {
 			Role:    llm.RoleUser,
 			Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "t1"}},
 		}}, false},
-		{"no_assistant_message", []llm.Message{llm.UserText("start")}, false},
-		{"empty_history", nil, false},
+		{"no assistant message", []llm.Message{llm.UserText("start")}, false},
+		{"empty history", nil, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -54,7 +116,8 @@ func TestIsThinkingOnlyTurn(t *testing.T) {
 	}
 }
 
-// fakeHooks is a programmable inner HookRunner used to verify steerHooks respects inner decisions.
+// fakeHooks is a programmable inner HookRunner used to verify that steerHooks respects
+// the inner decision.
 type fakeHooks struct {
 	prevent  bool
 	blocking []string
@@ -72,33 +135,33 @@ func (f fakeHooks) Stop(context.Context, []llm.Message) (bool, []string, string)
 func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 	empty := []llm.Message{assistantThinking("I should enumerate subdomains first")}
 
-	t.Run("nudges_empty_turn", func(t *testing.T) {
+	t.Run("empty turn injects a continue directive", func(t *testing.T) {
 		h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges, label: "worker-1 · #1"}
 		prevent, blocking, _ := h.Stop(context.Background(), empty)
 		if prevent {
-			t.Fatal("empty turn should not hard-stop")
+			t.Fatal("empty turn should not be hard-stopped")
 		}
 		if len(blocking) != 1 || blocking[0] != emptyTurnNudge {
 			t.Fatalf("blocking = %v, want [emptyTurnNudge]", blocking)
 		}
 	})
 
-	t.Run("does_not_intervene_with_text_or_tool", func(t *testing.T) {
+	t.Run("does not intervene when text or tools are present", func(t *testing.T) {
 		h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
 		normal := []llm.Message{{
 			Role:    llm.RoleAssistant,
-			Content: []llm.ContentBlock{llm.TextBlock("Scan complete, no open ports found")},
+			Content: []llm.ContentBlock{llm.TextBlock("scan complete, no open ports found")},
 		}}
 		if _, blocking, _ := h.Stop(context.Background(), normal); blocking != nil {
-			t.Fatalf("normal completion was misclassified as empty turn: %v", blocking)
+			t.Fatalf("normal wrap-up misjudged as an empty turn: %v", blocking)
 		}
 		if n := h.nudges.Load(); n != 0 {
-			t.Fatalf("should not increment counter when not intervening, got %d", n)
+			t.Fatalf("should not count when not intervening, got %d", n)
 		}
 	})
 
-	t.Run("allows_completion_after_limit", func(t *testing.T) {
-		const limit = 5 // user configured "empty response retry count" to 5
+	t.Run("allows wrap-up after the limit is reached", func(t *testing.T) {
+		const limit = 5 // the user configured "empty response retries" to 5
 		h := steerHooks{nudges: &atomic.Int64{}, limit: limit}
 		for i := 1; i <= limit; i++ {
 			if _, blocking, _ := h.Stop(context.Background(), empty); len(blocking) != 1 {
@@ -106,41 +169,142 @@ func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 			}
 		}
 		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
-			t.Fatalf("still nudging after exceeding limit: %v", blocking)
+			t.Fatalf("still injecting beyond the limit: %v", blocking)
 		}
 	})
 
-	// Configuring "empty response retry count" to -1 disables this layer; emptyTurnNudgeLimit resolves to 0.
-	t.Run("does_not_intervene_when_disabled", func(t *testing.T) {
+	// "empty response retries" set to -1 disables this layer; emptyTurnNudgeLimit parses to 0.
+	t.Run("does not intervene when disabled by config", func(t *testing.T) {
 		h := steerHooks{nudges: &atomic.Int64{}, limit: 0}
 		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
-			t.Fatalf("still nudging when disabled: %v", blocking)
+			t.Fatalf("still injecting when disabled: %v", blocking)
 		}
 	})
 
-	t.Run("respects_inner_hard_stop", func(t *testing.T) {
-		h := steerHooks{inner: fakeHooks{prevent: true, msg: "guard rejected completion"}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
+	t.Run("does not stack when inner decides a hard stop", func(t *testing.T) {
+		h := steerHooks{inner: fakeHooks{prevent: true, msg: "guard refused to finish"}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
 		prevent, blocking, msg := h.Stop(context.Background(), empty)
-		if !prevent || msg != "guard rejected completion" || blocking != nil {
-			t.Fatalf("inner hard-stop was overridden: prevent=%v blocking=%v msg=%q", prevent, blocking, msg)
+		if !prevent || msg != "guard refused to finish" || blocking != nil {
+			t.Fatalf("inner hard stop was rewritten: prevent=%v blocking=%v msg=%q", prevent, blocking, msg)
 		}
 		if n := h.nudges.Load(); n != 0 {
-			t.Fatalf("should not consume quota when deferring to inner, got %d", n)
+			t.Fatalf("should not consume quota when yielding to inner, got %d", n)
 		}
 	})
 
-	t.Run("respects_inner_continuation", func(t *testing.T) {
-		h := steerHooks{inner: fakeHooks{blocking: []string{"guard continuation reason"}}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
+	t.Run("does not stack when inner already wants to continue", func(t *testing.T) {
+		h := steerHooks{inner: fakeHooks{blocking: []string{"guard's reason to continue"}}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
 		_, blocking, _ := h.Stop(context.Background(), empty)
-		if len(blocking) != 1 || blocking[0] != "guard continuation reason" {
-			t.Fatalf("inner continuation message was overridden: %v", blocking)
+		if len(blocking) != 1 || blocking[0] != "guard's reason to continue" {
+			t.Fatalf("inner continue message was rewritten: %v", blocking)
 		}
 	})
 
-	t.Run("no_op_without_counter", func(t *testing.T) {
-		h := steerHooks{limit: defaultEmptyTurnNudges} // e.g. a future caller forgets to pass nudges
+	t.Run("behavior unchanged without a counter", func(t *testing.T) {
+		h := steerHooks{limit: defaultEmptyTurnNudges} // e.g. a future call site forgets to pass nudges
 		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
-			t.Fatalf("should not nudge without a counter: %v", blocking)
+			t.Fatalf("should not inject without a counter: %v", blocking)
 		}
 	})
+}
+
+func TestRunIntentEmptyCompletionIsExhausted(t *testing.T) {
+	g := newGateServer(t)
+	task := g.newTask(t, db.TaskCreateOptions{})
+
+	intentID, err := task.Store.AddIntent(
+		map[string]any{"summary": "test empty worker completion"},
+		1, nil, "planner",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	intent, token, claimedAt := g.s.engine.claimNext(task, "work#1")
+	if intent == nil {
+		t.Fatal("no intent claimed")
+	}
+
+	worker := agent.NewWorker(
+		stopReasonProvider{stop: "end_turn"},
+		"test-model", g.m.dir, nil, 0, 8,
+	)
+
+	g.s.engine.runIntent(
+		context.Background(), task, "work#1",
+		worker, intent, token, claimedAt, "", "",
+	)
+
+	var state string
+	err = g.m.pg.QueryRow(
+		`SELECT state FROM exploration_nodes WHERE id = $1`,
+		intentID,
+	).Scan(&state)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if state != "exhausted" {
+		t.Fatalf("empty completion state = %q, want exhausted", state)
+	}
+}
+
+func TestRunDetachedIntentTextOnlyCompletionIsDone(t *testing.T) {
+	g := newGateServer(t)
+	task := g.newTask(t, db.TaskCreateOptions{})
+
+	intentID, err := task.Store.AddIntent(
+		map[string]any{"summary": "test text-only chat completion"},
+		1, nil, "planner",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Detached chat can only claim a paused intent.
+	token, err := task.Store.ClaimIntentToken(intentID, "work#1")
+	if err != nil || token == "" {
+		t.Fatalf("claim intent: token=%q err=%v", token, err)
+	}
+	if err := task.Store.SettleIntentClaim(intentID, token, "paused"); err != nil {
+		t.Fatal(err)
+	}
+
+	worker := agent.NewWorker(
+		stopReasonProvider{stop: "end_turn"},
+		"test-model", g.m.dir, nil, 0, 8,
+	)
+	g.s.engine.SetAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
+		return &agent.Planner{}, worker
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := g.s.engine.runDetachedIntent(
+		ctx, task, intentID, "test-request",
+		"Please explain the result.",
+		"Please explain the result.",
+	); err != nil {
+		t.Fatalf("runDetachedIntent: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for g.s.engine.inflightCount(task.ID) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for detached intent to finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	node, err := task.Store.GetNode(intentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node == nil {
+		t.Fatal("intent not found")
+	}
+	if node.State != "done" {
+		t.Fatalf("text-only chat completion state = %q, want done", node.State)
+	}
 }

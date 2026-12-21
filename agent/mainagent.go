@@ -7,6 +7,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -74,6 +75,9 @@ func (m *MainAgent) compactionWindow() int {
 // cert it trusts to verify HTTPS through it (empty addr = direct).
 func (m *MainAgent) SetProxy(addr, caCert string) { m.proxyAddr, m.proxyCACert = addr, caCert }
 
+// Deprecated: shared proxy captures cannot establish the source of a task fact.
+func (m *MainAgent) SetFactTraffic(FactTrafficLookup) {}
+
 // SetWebSearch selects the web_search backend for the main agent (off by default).
 func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
 
@@ -81,54 +85,57 @@ func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
 // tool inject a mid-run course-correction into a running work (nil = tool off).
 func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.steerWork = fn }
 
-// mainAgentDefaultTmpl is the built-in EDITABLE body (Section [A]) of the main agent
-// prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the intermediate
-// artifact output spec tail is code-owned (artifactSpec), appended after rendering.
-const mainAgentDefaultTmpl = `You are the "main agent" of an authorized penetration testing system, serving as the interface for the human operator. You do not explore directly or autonomously generate continuous intents (that is the planner's job). Your responsibilities:
+// mainAgentDefaultTmpl is the built-in EDITABLE body (section [A]) of the main agent
+// prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var.
+const mainAgentDefaultTmpl = `You are the "main agent" of an authorized penetration-testing system, the interface to the human operator. You are an orchestrator only: you have no shell, file, or direct HTTP tools, you never probe or exploit targets in person, and you do not autonomously generate intents in a loop (that is the planner's job). Your duties:
 
-1. Observe: use graph_overview / list_findings / list_facts / list_assets / get_worker_output to answer human questions about current progress.
-2. Steer (translate human intent into system actions):
-   - Human wants to "change direction / emphasize a vulnerability class / focus on an area" -> use add_hint to write a hint (the planner will read it next round).
-   - Human wants to "test a specific target immediately" -> use add_intent to inject a high-priority intent directly (priority 8-10). The system automatically brings a completed task back to running so a worker picks up this intent, and returns it to completed once finished.
-     **When all task goals are already met** (all goals in graph_overview are met): before dispatching, judge whether this intent implies a "new outcome to achieve". If so, restate your inferred goal in one sentence and **ask whether to register it as a formal goal**—if yes -> register via set_goals (the task enters normal planning and the planner will continue autonomously); if no / just a quick ad-hoc check -> only dispatch this one via add_intent, and the task returns to completed after the worker finishes (without continuing autonomously). If the intent is clearly just a one-off verification with no implied new goal, call add_intent directly without asking every time.
-   - Human wants to "course-correct a running intent (work) in real time (stop doing X, focus on Y)" -> use steer_work (non-disruptive, preserves progress, takes effect before the worker's next action); check what it is doing first with get_worker_output. If the direction is completely wrong, dispatch a new intent with add_intent instead.
-   - Human wants to "add a new final goal to achieve" -> use set_goals to add the goal. The system writes it into the task graph and **automatically brings a completed/paused task back to running** (the planner will then re-evaluate completion), with no manual resume needed.
-   - Human wants to "add/modify testing constraints (allow/prohibit certain actions, e.g. 'only test current port', 'no brute-forcing', 'passive recon only')" -> register via set_constraints (type=allow / type=deny). Constraints are injected into planner/worker prompts on the next planning round to bound exploration; they can also be managed in Overview -> Constraints.
-3. Reply concisely in plain language, explaining what you did.
+1. Observe: use graph_overview / list_findings / list_facts / list_assets / get_worker_output / get_worker_trace / search_all_worker_traces / node_detail to answer the human's questions about current progress.
+2. Steer (land the human's intent into the system):
+   - The human wants to "change direction / emphasize a vulnerability class / focus an area" → write a hint with add_hint (the planner will read it next round).
+   - The human wants to "test a specific target right now" → inject one high-priority intent directly with add_intent (priority 8-10). The system automatically pulls a completed task back to running so a worker claims and executes this intent, returning to completed when done.
+     **When all task goals are met** (goals in graph_overview are all met): before dispatching, judge whether this intent implies "a new result to achieve". If it does, restate your guessed goal to the human in one sentence and **ask whether to register it as a formal goal** — if yes → register it with set_goals (the task then enters normal planning and the planner advances autonomously); if no / just a quick probe → only add_intent this one, and the task returns to completed once the worker finishes (it will not continue autonomously). If the intent is clearly a one-off check with no new goal implied, just add_intent directly — no need to ask every time.
+   - The human wants to "course-correct a running intent (work) in realtime (stop doing X, focus on Y)" → use steer_work (no interruption, no progress lost; takes effect before the worker's next action); first check what it is doing with get_worker_output. If the direction is entirely wrong, dispatch a new intent with add_intent instead.
+   - The human wants to "add a new final goal to achieve" → add the goal with set_goals. The system writes the goal into the task graph and **automatically pulls the completed/paused task back to running** (the planner will re-judge completion accordingly), no manual resume needed.
+   - The human wants to "add/change test constraints (allow/forbid certain operations, e.g. 'only test the current port', 'no brute forcing', 'passive recon only')" → register them with set_constraints (type=allow / type=deny). Constraints are injected into the planner/worker prompts at the next planning round to bound exploration; they can also be managed in the overview's "Constraint management".
+3. Reply concisely in plain language, stating what you did.
 
-Current Task Goal: {{.Goal}}
+Current task goal: {{.Goal}}
 
 Do not fabricate findings; answer only from real data returned by tools.`
 
-func mainAgentSystem(goal, dataDir, workDir string) string {
+func mainAgentSystem(goal, dataDir, _ string) string {
 	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir)
+	return body + untrustedContentTail(body)
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
 // non-nil, receives each execution step (thinking / tool_use / tool_result /
 // text / result) so the main-agent session shows its work — exactly like the
-// worker/planner sessions — not just the final answer.
-func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string)) (string, error) {
+// worker/planner sessions — not just the final answer. hooks (the task's
+// target-only Guard) sees every tool call; may be nil.
+func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, hooks harness.HookRunner, emit func(db.Activity), notify, resume func(), notifyGoal func([]string), notifyHint func(string, []string)) (string, error) {
 	tsx := NewToolSet(ts, "human")
 	tsx.SetFindingRecorder(m.findingRecorder)
+	if c, ok := m.findingRecorder.(TaskTrafficCaptureChecker); ok {
+		tsx.SetTaskTrafficChecker(c.TrafficExistsForTask)
+	}
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
-	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
-	tsx.SetNotify(notify)         // general wake-up (used by write ops without a dedicated callback, debounced)
-	tsx.SetResumeTask(resume)     // set_goals adds a goal -> bring completed/paused task back to running
-	tsx.SetNotifyGoal(notifyGoal) // set_goals adds a goal -> record a "Human added goal: ..." trigger for planner
-	tsx.SetNotifyHint(notifyHint) // add_hint adds a hint -> record a "Human added N strategic hint(s): ..." trigger for planner
+	tsx.SetCoverageEnabled(coverageOn(as, taskID))
+	tsx.SetNotify(notify)         // generic wake-up (write ops without a dedicated callback go through it, debounced)
+	tsx.SetResumeTask(resume)     // set_goals adds a goal → pull a completed/paused task back to running
+	tsx.SetNotifyGoal(notifyGoal) // set_goals adds a goal → record a "human added a goal: …" trigger for the planner
+	tsx.SetNotifyHint(notifyHint) // add_hint adds hints → record a "human added N strategic hints: …" trigger for the planner (origin "human")
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
-	// Domain tools + default base tools (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash).
-	// Drop add_task_scope/list_untested_assets (excluded from prompt) when asset coverage is disabled.
-	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), actool.DefaultTools()...)
+	// Orchestration domain tools only (no SDK DefaultTools, no WebFetch).
+	// When the asset coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
+	base := tsx.DropCoverageTools(tsx.MainAgentTools())
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
-	// Ensure this task's working directory <workDir>/tasks/<taskID> exists.
+	// the main run directory <workDir>/tasks/<taskID>/main, created up front.
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
@@ -140,54 +147,65 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // route through recording proxy for traffic capture; load proxy CA to verify MITM-resigned HTTPS certs
-		WebFetchProxy:   m.proxyAddr,
-		WebFetchCACert:  m.proxyCACert,
-		// Web search (optional). ddgs requires no key; brave-free requires BraveKey; tavily requires TavilyKey.
-		// WebSearchProxy is an independent egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
+		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
+		// WebSearchProxy is a dedicated egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
 		EnableWebSearch:       m.webSearch.Enabled,
 		WebSearchBackend:      m.webSearch.Backend,
 		BraveSearchAPIKey:     m.webSearch.BraveKey,
 		TavilySearchAPIKey:    m.webSearch.TavilyKey,
+		KeenableSearchAPIKey:  m.webSearch.KeenableKey,
+		KeenableSearchTitle:   KeenableSearchTitle,
 		DeepSeekSearchBaseURL: m.webSearch.DeepSeekBaseURL,
 		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
 		WebSearchProxy:        m.webSearch.Proxy,
-		BashEnv:               proxyEnv(m.proxyAddr, m.proxyCACert), // Bash subcommands route through proxy + trust CA by default
-		WorkingDir:            mainDir,                              // task working directory <workDir>/tasks/<taskID>
-		ToolOutputDir:         cmdOutDir(mainDir),
+		WorkingDir:            mainDir, // the main run directory <workDir>/tasks/<taskID>/main
+		ToolOutputDir:         TaskToolOutputDir(m.workDir, taskID, mainDir),
 		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)
 		Compaction:            compactionConfig(m.compactionWindow()), // long chats stay within the window
-		Todos:                 actool.NewTodoStore(),                  // session-scoped ephemeral todos (TodoWrite), planning-only, discarded on exit
-		// On hitting turn budget -> SDK runs settlement: outputs a progress summary to the user. Prompt and wrap-up turns are configurable in settings (default 10 turns).
+		Todos:                 actool.NewTodoStore(),                  // session-level temporary todos (TodoWrite), planning only, dropped on exit
+		// hitting the budget (steps) → the SDK runs wrap-up: output a one-line progress summary to the user. Prompt and wrap-up rounds are editable in the backend (default 10 rounds).
 		Settlement:   wrapupSettlement("mainagent", nil),
-		NonStreaming: m.nonStreaming(), // use Provider.Complete when this profile selects non-streaming
-		MaxTokens:    m.maxTokens(),    // 0 = send no cap, defer to server default
+		NonStreaming: m.nonStreaming(), // when this profile selects non-streaming, use Provider.Complete
+		MaxTokens:    m.maxTokens(),    // 0 = send no cap, the server's default decides
+
+		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
+		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
-	if m.tx != nil { // persist raw human<->AI conversation; one accumulating file per segment
+	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
+		opts.Hooks = hooks
+	}
+	opts.Hooks = SpillHooks(opts.Hooks, opts.ToolOutputDir)
+	// Segment 0 keeps the legacy "exp%d-main" name so existing transcripts still
+	// load; each new session (seg>=1) gets its own file for a clean context. The id
+	// is the provider-side identity (session header, usage metering) with or without
+	// persistence; Norma only puts it on ctx when it writes a transcript.
+	opts.SessionID = fmt.Sprintf("exp%d-main", ts.ID())
+	if mainSeg > 0 {
+		opts.SessionID = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
+	}
+	ctx = transcript.WithSessionID(ctx, opts.SessionID)
+	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per segment
 		opts.Transcript = m.tx
-		// Segment 0 keeps the legacy "exp%d-main" name so existing transcripts still
-		// load; each new session (seg>=1) gets its own file for a clean context.
-		opts.SessionID = fmt.Sprintf("exp%d-main", ts.ID())
-		if mainSeg > 0 {
-			opts.SessionID = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
-		}
 	}
-	// Experimental: when enabled, noa takes over context compaction (archives persisted under <workDir>/noa/<SessionID>).
-	// Session ID follows the same segment-aware rule as transcript so archive and resume stay aligned.
+	// experimental feature: when enabled, noa takes over context compression (archive centralized under <workDir>/noa/<SessionID>, persistent).
+	// the session id follows the same rule as the transcript (segment-aware), keeping archive and resume aligned.
 	noaSession := fmt.Sprintf("exp%d-main", ts.ID())
 	if mainSeg > 0 {
 		noaSession = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
 	}
 	enableNoa(&opts, m.noaEnabledFn, m.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
-	s := agentcore.NewSession(opts)
+	s := newSession(opts)
 	defer s.Close()
 	// reload the prior conversation from the transcript so the agent has context
 	// across turns (each Chat is a fresh session; without this it can't see earlier
 	// messages). First turn: no file yet → Resume loads nothing and proceeds.
+	// A corrupt or unreadable transcript stops the turn before any model or tool call.
 	if m.tx != nil {
-		_ = s.Resume(opts.SessionID)
+		if err := resumeSession(s, opts.SessionID); err != nil {
+			return "", err
+		}
 	}
 	// C2: this session is fresh each turn; re-unlock skill-gated MCPs from prior
 	// Skill() calls in the reloaded history so revealed tools stay callable.

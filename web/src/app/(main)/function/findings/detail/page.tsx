@@ -5,62 +5,147 @@ import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
-import { ArrowLeftIcon, ArrowUpRightIcon, ShieldAlertIcon } from "lucide-react";
+import { ArrowLeftIcon, ArrowUpRightIcon, BookOpenIcon, CodeIcon, InfoIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { CopyButton } from "@/components/copy-button";
+import { FindingEvidenceView } from "@/components/finding-evidence-view";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
+import { FindingSummary } from "@/components/finding-summary";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
 import { Markdown } from "@/components/markdown";
+import { ScrollToEndArea } from "@/components/scroll-to-bottom-button";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
-import { Separator } from "@/components/ui/separator";
-import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useQueryState } from "@/hooks/use-query-state";
+import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { findingReportMarkdown } from "@/lib/finding-report";
+import { findingReturnHref } from "@/lib/navigation";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import type { Finding, FindingReportState, FindingStatus, Severity } from "@/lib/types";
 
+import {
+  FINDING_REPORT_STATES,
+  FINDING_STATUSES,
+  REPORT_STATE_META,
+  ReportStateBadge,
+  SEVERITIES,
+  VerificationBadge,
+} from "../_components/findings-table";
 import { FindingLineageView } from "./lineage";
 
-const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
-const FINDING_STATUSES: FindingStatus[] = [
-  "pending",
-  "in_progress",
-  "confirmed",
-  "resolved",
-  "fixed",
-  "false_positive",
-  "ignored",
-  "duplicate",
-  "risk_accepted",
-];
-
 function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("en-US");
+  const date = new Date(ts);
+  return Number.isNaN(date.getTime()) ? t("Not recorded") : date.toLocaleString(intlLocale);
 }
 
-// FieldRow is one label/value line in the right-hand status panel.
-function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
+function ReviewField<T extends string>({
+  label,
+  value,
+  options,
+  optionLabel,
+  readOnly,
+  onChange,
+  children,
+}: {
+  label: string;
+  value: T;
+  options: readonly T[];
+  optionLabel: (value: T) => string;
+  readOnly?: boolean;
+  onChange: (value: T) => Promise<void>;
+  children: React.ReactNode;
+}) {
   return (
-    <div className="flex items-start justify-between gap-3 py-2.5">
-      <span className="shrink-0 pt-0.5 text-xs text-muted-foreground">{label}</span>
-      <div className="flex min-w-0 flex-col items-end gap-1 text-right text-sm">{children}</div>
+    <div className="flex min-w-0 flex-col items-start justify-between gap-1.5 bg-card @xs:px-3 px-2 py-3">
+      <dt className="text-muted-foreground text-xs">{label}</dt>
+      <dd className="w-full [&>span]:whitespace-normal">
+        {readOnly ? (
+          children
+        ) : (
+          <Select value={value} onValueChange={(next) => void onChange(next as T)}>
+            <SelectTrigger
+              size="sm"
+              aria-label={`${label} · ${optionLabel(value)}`}
+              className="-ms-1 w-max max-w-full gap-1 border-transparent px-1 py-1 hover:border-border hover:bg-muted data-[size=sm]:h-auto [&>span]:whitespace-normal"
+            >
+              {children}
+            </SelectTrigger>
+            <SelectContent position="popper" align="start">
+              <SelectGroup>
+                {options.map((option) => (
+                  <SelectItem key={option} value={option}>
+                    {optionLabel(option)}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        )}
+      </dd>
     </div>
   );
 }
 
-function FindingDetailInner() {
+function DetailedReport({ report }: { report: string }) {
+  const [raw, setRaw] = React.useState(false);
+  return (
+    <Card className="mx-auto max-w-5xl">
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+        <h2 className="font-semibold">{t("Detailed report")}</h2>
+        {report && (
+          <Button size="sm" variant="outline" onClick={() => setRaw(!raw)}>
+            {raw ? <BookOpenIcon /> : <CodeIcon />}
+            {raw ? t("Preview") : t("View source")}
+          </Button>
+        )}
+      </CardHeader>
+      <CardContent>
+        {report ? (
+          <ScrollToEndArea key={String(raw)} contentKey={report} viewportClassName="max-h-[75dvh] border-t pt-4">
+            {raw ? (
+              <pre className="whitespace-pre-wrap rounded-lg bg-muted/50 p-3 font-mono text-xs leading-5">{report}</pre>
+            ) : (
+              <div className="[&_table]:wrap-break-word mx-auto max-w-[88ch] [&_:is(h1,h2,h3,h4,h5,h6)]:mt-5 [&_:is(h1,h2,h3,h4,h5,h6)]:font-semibold [&_blockquote]:bg-muted/40 [&_blockquote]:py-2 [&_h1]:text-lg [&_h2]:text-base [&_td]:p-2 [&_th]:p-2">
+                <Markdown text={report} semanticHeadings />
+              </div>
+            )}
+          </ScrollToEndArea>
+        ) : (
+          <p className="text-muted-foreground">{t("No detailed report yet.")}</p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function FindingDetailRoute() {
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
+  const backHref = findingReturnHref(searchParams.get("from_task") ?? searchParams.get("context_task"));
   const contextTaskId = searchParams.get("context_task") ?? "";
+
+  // Isolate pending reads and edits when navigating between findings or inherited task views.
+  return (
+    <FindingDetailInner
+      key={JSON.stringify([id, contextTaskId])}
+      id={id}
+      contextTaskId={contextTaskId}
+      backHref={backHref}
+    />
+  );
+}
+
+function FindingDetailInner({ id, contextTaskId, backHref }: { id: string; contextTaskId: string; backHref: string }) {
   const [finding, setFinding] = React.useState<Finding | null>(null);
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState("overview");
+  const [tab, setTab] = useQueryState("tab", "overview", ["overview", "report", "lineage"]);
 
   const load = React.useCallback(() => {
     if (!id) {
@@ -85,10 +170,10 @@ function FindingDetailInner() {
       try {
         const updated = await api.setFindingSeverity(id, next);
         setFinding(updated);
-        toast.success(`Severity updated to "${statusMeta("severity", next).label}"`);
+        toast.success(t('Severity changed to "{label}"', { label: statusMeta("severity", next).label }));
       } catch (e) {
         setFinding((cur) => (cur ? { ...cur, severity: prev } : cur));
-        toast.error("Update failed: " + (e as Error).message);
+        toast.error(t("Update failed: {error}", { error: (e as Error).message }));
       }
     },
     [finding, id],
@@ -102,10 +187,27 @@ function FindingDetailInner() {
       try {
         const updated = await api.setFindingStatus(id, next);
         setFinding(updated);
-        toast.success(`Status updated to "${statusMeta("finding", next).label}"`);
+        toast.success(t('Status changed to "{label}"', { label: statusMeta("finding", next).label }));
       } catch (e) {
         setFinding((cur) => (cur ? { ...cur, status: prev } : cur));
-        toast.error("Update failed: " + (e as Error).message);
+        toast.error(t("Update failed: {error}", { error: (e as Error).message }));
+      }
+    },
+    [finding, id],
+  );
+
+  const changeReportState = React.useCallback(
+    async (next: FindingReportState) => {
+      if (!finding || finding.inherited || next === (finding.report_state ?? "none")) return;
+      const prev = finding.report_state ?? "none";
+      setFinding({ ...finding, report_state: next });
+      try {
+        const updated = await api.setFindingReportState(id, next);
+        setFinding(updated);
+        toast.success(t('Report stage changed to "{label}"', { label: REPORT_STATE_META[next].label }));
+      } catch (e) {
+        setFinding((cur) => (cur ? { ...cur, report_state: prev } : cur));
+        toast.error(t("Update failed: {error}", { error: (e as Error).message }));
       }
     },
     [finding, id],
@@ -114,11 +216,11 @@ function FindingDetailInner() {
   if (!finding) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
-        <p className="text-muted-foreground">{loaded ? `Finding ${id} not found` : "Loading…"}</p>
+        <p className="text-muted-foreground">{loaded ? t("Finding {id} not found", { id }) : t("Loading…")}</p>
         {loaded && (
           <Button asChild variant="outline">
-            <Link href="/function/findings">
-              <ArrowLeftIcon /> Back to Findings
+            <Link href={backHref}>
+              <ArrowLeftIcon /> {t("Back to findings")}
             </Link>
           </Button>
         )}
@@ -126,210 +228,153 @@ function FindingDetailInner() {
     );
   }
 
-  const title = finding.name || finding.vulnclass || "Uncategorized";
+  const title = finding.name || finding.vulnclass || t("Uncategorized");
+  const report = findingReportMarkdown(finding);
+  // The page already displays the stale notice. Keep it in standalone clipboard copies.
+  const preview = finding.report_stale ? findingReportMarkdown({ ...finding, report_stale: false }) : report;
 
   return (
-    <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
-      {/* Sticky header */}
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
-        <div className="flex flex-wrap items-center gap-2">
-          <SidebarTrigger className="-ml-1" />
-          <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link href="/function/findings">
-              <ArrowLeftIcon />
+    <Tabs value={tab} onValueChange={setTab} className="@container min-w-0 gap-4">
+      <header className="wrap-anywhere flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-muted-foreground text-xs">
+            <Link href={backHref} className="inline-flex items-center gap-1 hover:text-foreground">
+              <ArrowLeftIcon className="size-3.5" /> {t("Back to findings")}
             </Link>
-          </Button>
-          <ShieldAlertIcon className="size-4 text-muted-foreground" />
-          <h1 className="max-w-md truncate text-sm font-semibold" title={title}>
-            {title}
-          </h1>
-          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">#{finding.id}</code>
-          <Separator orientation="vertical" className="mx-1 h-4" />
-          <StatusBadge domain="severity" value={finding.severity} dot />
-          <StatusBadge domain="finding" value={finding.status} dot />
-          {finding.inherited && finding.source_task_id && (
-            <Badge variant="outline">Source Task #{finding.source_task_id} · Read-only</Badge>
+            <code className="rounded bg-muted px-1.5 py-0.5">
+              <span className="sr-only">{t("Vulnerability ID")} </span>#{finding.id}
+            </code>
+            {finding.inherited && finding.source_task_id && (
+              <Badge variant="outline" className="h-auto max-w-full whitespace-normal">
+                {t("Source task #{id} · read-only", { id: finding.source_task_id })}
+              </Badge>
+            )}
+          </div>
+          {report && <CopyButton text={report} label={t("Copy report")} successMessage={t("Detailed report copied")} />}
+        </div>
+        <div className="space-y-2">
+          <h1 className="font-semibold @2xl:text-2xl text-xl tracking-tight">{title}</h1>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-muted-foreground text-xs">
+            {finding.vulnclass && finding.vulnclass !== title && (
+              <code className="rounded bg-muted px-1.5 py-0.5">
+                <span className="sr-only">{t("Vulnerability type")} </span>
+                {finding.vulnclass}
+              </code>
+            )}
+            {finding.task_id ? (
+              <Link
+                href={`/function/tasks/detail?id=${encodeURIComponent(finding.task_id)}`}
+                className="inline-flex min-w-0 @2xl:max-w-[50%] max-w-full items-center gap-1 text-primary hover:underline"
+                title={finding.task_description}
+              >
+                <span className="sr-only">{t("Task")} </span>
+                <span className="truncate">{finding.task_description || `#${finding.task_id}`}</span>
+                <ArrowUpRightIcon className="size-3 shrink-0" />
+              </Link>
+            ) : (
+              <span>{t("— (task deleted)")}</span>
+            )}
+            <span>
+              {t("Found at")}{" "}
+              <time dateTime={finding.ts} className="tabular-nums">
+                {fmtTime(finding.ts)}
+              </time>
+            </span>
+          </div>
+        </div>
+
+        <div className="overflow-hidden rounded-xl border">
+          <dl className="grid @3xl:grid-cols-4 grid-cols-2 gap-px bg-border">
+            <ReviewField
+              label={t("Severity")}
+              value={finding.severity}
+              options={SEVERITIES}
+              optionLabel={(value) => statusMeta("severity", value).label}
+              readOnly={finding.inherited}
+              onChange={changeSeverity}
+            >
+              <StatusBadge domain="severity" value={finding.severity} dot />
+            </ReviewField>
+            <ReviewField
+              label={t("Triage status")}
+              value={finding.status}
+              options={FINDING_STATUSES}
+              optionLabel={(value) => statusMeta("finding", value).label}
+              readOnly={finding.inherited}
+              onChange={changeStatus}
+            >
+              <StatusBadge domain="finding" value={finding.status} dot />
+            </ReviewField>
+            <ReviewField
+              label={t("Report stage")}
+              value={finding.report_state ?? "none"}
+              options={FINDING_REPORT_STATES}
+              optionLabel={(value) => (REPORT_STATE_META[value] ?? REPORT_STATE_META.none).label}
+              readOnly={finding.inherited}
+              onChange={changeReportState}
+            >
+              <ReportStateBadge state={finding.report_state} />
+            </ReviewField>
+            <div className="flex min-w-0 flex-col justify-between gap-1.5 bg-muted @xs:px-3 px-2 py-3">
+              <dt className="text-muted-foreground text-xs">{t("Automated verification")}</dt>
+              <dd className="flex items-center py-1 text-sm [&>span]:whitespace-normal">
+                {finding.verification_status ? (
+                  <VerificationBadge finding={finding} />
+                ) : (
+                  <span className="text-muted-foreground">{t("Not recorded")}</span>
+                )}
+              </dd>
+            </div>
+          </dl>
+          {finding.verification_note?.trim() && (
+            <div className="flex items-start gap-2 border-t bg-muted/40 px-3 py-2 text-sm">
+              <InfoIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+              <p className="whitespace-pre-wrap leading-relaxed">{finding.verification_note}</p>
+            </div>
           )}
         </div>
-        <TabsList>
-          <TabsTrigger value="overview">Overview</TabsTrigger>
-          <TabsTrigger value="lineage">Lineage</TabsTrigger>
-        </TabsList>
+        {finding.report_stale && (
+          <Alert className="border-amber-500/40 bg-amber-500/5">
+            <TriangleAlertIcon className="text-amber-700 dark:text-amber-400" />
+            <AlertDescription className="text-foreground">
+              {t("Traffic evidence has changed; the detailed report is pending an update.")}
+            </AlertDescription>
+          </Alert>
+        )}
       </header>
 
-      {/* Tab content */}
-      <div className="flex-1 p-4 lg:p-6">
-        {/* Overview: Left (Summary + Evidence) / Right (Status Panel) */}
-        <TabsContent value="overview" className="mt-0">
-          <div className="grid gap-4 lg:grid-cols-3">
-            {/* Left column */}
-            <div className="flex flex-col gap-4 lg:col-span-2">
-              <Card>
-                <CardHeader>
-                  <CardTitle className="text-sm">Summary</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "(No summary)"}</p>
-                </CardContent>
-              </Card>
-              <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
-              <Card>
-                <CardHeader>
-                  <CardTitle className="text-sm">Evidence / PoC</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  {finding.evidence ? (
-                    <pre className="max-h-[46vh] overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-xs whitespace-pre-wrap">
-                      {finding.evidence}
-                    </pre>
-                  ) : (
-                    <p className="text-sm text-muted-foreground">(No evidence)</p>
-                  )}
-                </CardContent>
-              </Card>
-              <FindingTrafficPanel
-                key={id}
-                findingId={id}
-                contextTask={contextTaskId || undefined}
-                readOnly={finding.inherited}
-                onChanged={load}
-              />
-              {/* Below evidence: Detailed Report (Markdown rendered) */}
-              <Card>
-                <CardHeader className="flex-row items-center justify-between">
-                  <CardTitle className="text-sm">Detailed Report</CardTitle>
-                  {finding.report && <CopyButton text={finding.report} successMessage="Detailed report copied" />}
-                </CardHeader>
-                <CardContent>
-                  {finding.report_stale ? (
-                    <Alert>
-                      <AlertDescription>Traffic evidence has changed; detailed report needs updating.</AlertDescription>
-                    </Alert>
-                  ) : null}
-                  {finding.report ? (
-                    <Markdown text={finding.report} />
-                  ) : (
-                    <p className="text-sm text-muted-foreground">No detailed report yet.</p>
-                  )}
-                </CardContent>
-              </Card>
-            </div>
+      <TabsList variant="line" className="w-full justify-start border-b p-0 group-data-horizontal/tabs:h-auto">
+        <TabsTrigger value="overview" className="h-auto flex-none px-2 py-2 @lg:text-sm text-xs after:-bottom-px">
+          {t("Overview")}
+        </TabsTrigger>
+        <TabsTrigger value="report" className="h-auto flex-none px-2 py-2 @lg:text-sm text-xs after:-bottom-px">
+          {t("Report")}
+        </TabsTrigger>
+        <TabsTrigger
+          value="lineage"
+          className="h-auto flex-initial whitespace-normal px-2 py-2 @lg:text-sm text-xs after:-bottom-px"
+        >
+          {t("Exploration graph")}
+        </TabsTrigger>
+      </TabsList>
 
-            {/* Right column: Status Panel */}
-            <Card className="h-fit lg:sticky lg:top-24">
-              <CardHeader>
-                <CardTitle className="text-sm">Status</CardTitle>
-              </CardHeader>
-              <CardContent className="divide-y">
-                {/* Finding ID */}
-                <FieldRow label="Finding ID">
-                  <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                    #{finding.id}
-                  </code>
-                </FieldRow>
-
-                {/* Severity */}
-                <FieldRow label="Severity">
-                  {finding.inherited ? (
-                    <StatusBadge domain="severity" value={finding.severity} dot />
-                  ) : (
-                    <Select value={finding.severity} onValueChange={(v) => changeSeverity(v as Severity)}>
-                      <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
-                        <StatusBadge domain="severity" value={finding.severity} dot />
-                      </SelectTrigger>
-                      <SelectContent position="popper" align="end">
-                        <SelectGroup>
-                          {SEVERITIES.map((sv) => (
-                            <SelectItem key={sv} value={sv}>
-                              {statusMeta("severity", sv).label}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  )}
-                </FieldRow>
-
-                {/* Status */}
-                <FieldRow label="Status">
-                  {finding.inherited ? (
-                    <StatusBadge domain="finding" value={finding.status} dot />
-                  ) : (
-                    <Select value={finding.status} onValueChange={(v) => changeStatus(v as FindingStatus)}>
-                      <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
-                        <StatusBadge domain="finding" value={finding.status} dot />
-                      </SelectTrigger>
-                      <SelectContent position="popper" align="end">
-                        <SelectGroup>
-                          {FINDING_STATUSES.map((st) => (
-                            <SelectItem key={st} value={st}>
-                              {statusMeta("finding", st).label}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  )}
-                </FieldRow>
-
-                {/* Vulnerability Type */}
-                <FieldRow label="Vulnerability Type">
-                  {finding.vulnclass ? (
-                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{finding.vulnclass}</code>
-                  ) : (
-                    <span className="text-muted-foreground">—</span>
-                  )}
-                </FieldRow>
-
-                {/* Affected Assets */}
-                <FieldRow label="Affected Assets">
-                  {finding.assets && finding.assets.length > 0 ? (
-                    <div className="flex flex-wrap justify-end gap-1">
-                      {finding.assets.map((a) => (
-                        <code
-                          key={a.id}
-                          className="max-w-[16rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
-                          title={`${a.type} · ${a.label}`}
-                        >
-                          {a.label}
-                        </code>
-                      ))}
-                    </div>
-                  ) : (
-                    <span className="text-muted-foreground">—</span>
-                  )}
-                </FieldRow>
-
-                {/* Task */}
-                <FieldRow label="Task">
-                  {finding.task_id ? (
-                    <Link
-                      href={`/function/tasks/detail?id=${finding.task_id}`}
-                      className="inline-flex max-w-[16rem] items-center gap-1 text-primary hover:underline"
-                      title={finding.task_description}
-                    >
-                      <span className="truncate">{finding.task_description || `#${finding.task_id}`}</span>
-                      <ArrowUpRightIcon className="size-3 shrink-0" />
-                    </Link>
-                  ) : (
-                    <span className="text-muted-foreground">— (Task deleted)</span>
-                  )}
-                </FieldRow>
-
-                {/* Discovered At */}
-                <FieldRow label="Discovered At">
-                  <span className="tabular-nums">{fmtTime(finding.ts)}</span>
-                </FieldRow>
-              </CardContent>
-            </Card>
-          </div>
-        </TabsContent>
-
-        {/* Lineage: Attack path tracing back from the task's initial node to this finding node */}
-        <TabsContent value="lineage" className="mt-0">
-          <FindingLineageView findingId={finding.id} />
-        </TabsContent>
-      </div>
+      <TabsContent value="overview" className="wrap-anywhere min-w-0 space-y-4">
+        <FindingSummary finding={finding} />
+        <FindingEvidenceView finding={finding} />
+        <FindingTrafficPanel
+          findingId={id}
+          contextTask={contextTaskId || undefined}
+          readOnly={finding.inherited}
+          onChanged={load}
+        />
+        <FindingRetestPanel findingId={id} readOnly={finding.inherited} onCompleted={load} />
+      </TabsContent>
+      <TabsContent value="report" className="wrap-anywhere min-w-0">
+        <DetailedReport report={preview} />
+      </TabsContent>
+      <TabsContent value="lineage" className="min-w-0">
+        <FindingLineageView findingId={finding.id} />
+      </TabsContent>
     </Tabs>
   );
 }
@@ -338,7 +383,7 @@ function FindingDetailInner() {
 export default function FindingDetailPage() {
   return (
     <React.Suspense fallback={null}>
-      <FindingDetailInner />
+      <FindingDetailRoute />
     </React.Suspense>
   );
 }

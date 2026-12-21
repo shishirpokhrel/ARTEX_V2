@@ -9,24 +9,19 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// Manual CRUD endpoints for overview "Constraint Management" plus injection-scope
-// toggle resolution. Operational constraints (allow/deny) share the same
-// task_constraints table as the agent's set_constraints tool; these endpoints let
-// humans add, edit, and delete them directly in the UI. Constraints are prompt
-// context only -- mutations do NOT notify the planner, and the next planning cycle
-// reads them from the DB naturally (by product design). Every mutating handler
-// runs through beginTaskOperation/decInflight to avoid racing with task deletion
-// (consistent with target/intent CRUD).
+// Human CRUD endpoints for the overview "Constraint Management" card + injection-scope
+// switch parsing. Operational constraints (allow/deny) share the task_constraints table
+// with the agent-side set_constraints tool; here a human edits them in the UI. Constraints
+// are prompt context only — edits do [not] notify the planner; the next planning round reads the table anyway (product decision). Each handler uses beginTaskOperation/decInflight to avoid racing task deletion (matching goal/intent CRUD).
 
-// Settings keys for injection-scope toggles; both default to enabled (GetBool second arg = true).
+// Settings keys for the injection-scope switches, both on by default (GetBool's second arg = true).
 const (
 	settingConstraintsInjectPlanner = "constraints_inject_planner"
 	settingConstraintsInjectWorker  = "constraints_inject_worker"
 )
 
-// constraintInjectPlanner / constraintInjectWorker report whether operational
-// constraints are injected into the respective agent's system prompt (default on).
-// Passed as resolvers to planner/worker and read each turn so toggle changes take effect immediately.
+// constraintInjectPlanner / constraintInjectWorker report whether operational constraints
+// are injected into the given agent's system prompt (default on). Passed to planner/worker as resolvers: read every round, so toggling takes effect immediately.
 func (s *Server) constraintInjectPlanner() bool {
 	return s.m.pg.GetBool(settingConstraintsInjectPlanner, true)
 }
@@ -35,7 +30,7 @@ func (s *Server) constraintInjectWorker() bool {
 	return s.m.pg.GetBool(settingConstraintsInjectWorker, true)
 }
 
-// listConstraints returns all operational constraints for this task (allow first, deny after).
+// listConstraints returns all operational constraints of this task (allow first, then deny).
 func (s *Server) listConstraints(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -50,7 +45,7 @@ func (s *Server) listConstraints(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"constraints": constraintDTOs(rows)})
 }
 
-// addConstraint manually adds an operational constraint (kind=allow|deny). Does not notify planner.
+// addConstraint manually adds one operational constraint (kind=allow|deny). Does not notify the planner.
 func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -58,7 +53,7 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
-		writeErr(w, 409, "task is being deleted, cannot add constraint")
+		writeErr(w, 409, "Task is being deleted; cannot add constraint")
 		return
 	}
 	defer s.engine.decInflight(t.ID)
@@ -73,7 +68,7 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 	}
 	text := strings.TrimSpace(body.Text)
 	if text == "" {
-		writeErr(w, 400, "constraint text cannot be empty")
+		writeErr(w, 400, "Constraint text cannot be empty")
 		return
 	}
 	kind := normalizeConstraintKind(body.Kind)
@@ -89,7 +84,7 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(id, 10), Kind: kind, Text: text, Origin: "human"})
 }
 
-// editConstraint manually updates a constraint (kind + text). Does not notify planner.
+// editConstraint manually edits one constraint (kind + text). Does not notify the planner.
 func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -97,7 +92,7 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
-		writeErr(w, 409, "task is being deleted, cannot edit constraint")
+		writeErr(w, 409, "Task is being deleted; cannot edit constraint")
 		return
 	}
 	defer s.engine.decInflight(t.ID)
@@ -117,7 +112,7 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 	}
 	text := strings.TrimSpace(body.Text)
 	if text == "" {
-		writeErr(w, 400, "constraint text cannot be empty")
+		writeErr(w, 400, "Constraint text cannot be empty")
 		return
 	}
 	kind := normalizeConstraintKind(body.Kind)
@@ -132,7 +127,7 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(cid, 10), Kind: kind, Text: text})
 }
 
-// deleteConstraint manually deletes a constraint. Does not notify planner.
+// deleteConstraint manually deletes one constraint. Does not notify the planner.
 func (s *Server) deleteConstraint(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -140,7 +135,7 @@ func (s *Server) deleteConstraint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
-		writeErr(w, 409, "task is being deleted, cannot delete constraint")
+		writeErr(w, 409, "Task is being deleted; cannot delete constraint")
 		return
 	}
 	defer s.engine.decInflight(t.ID)

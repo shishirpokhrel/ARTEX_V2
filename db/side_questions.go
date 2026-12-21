@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/google/uuid"
 )
 
-var ErrSideBusy = errors.New("a side question is already being answered in the current session")
-var ErrSideParentGone = errors.New("side question parent session has been deleted or archived")
+var ErrSideBusy = errors.New("the current session already has a side question being answered")
+var ErrSideParentGone = errors.New("the side question's parent session has been deleted or archived")
 
 // Lock the real parent before the side session, also covering soft task/intent
 // deletion. A delayed checkpoint cannot recreate data after archive cleanup.
@@ -121,41 +122,19 @@ func (d *DB) CurrentSideRequest(ctx context.Context, key string) (*sidequestion.
 }
 
 func (d *DB) SideHistory(ctx context.Context, key string, before int64, limit int) ([]sidequestion.Exchange, error) {
-	rows, err := d.QueryContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND ($2::bigint=0 OR ordinal<$2) ORDER BY ordinal DESC LIMIT $3`, key, before, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []sidequestion.Exchange{}
-	for rows.Next() {
-		e, err := scanSide(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	return queryListContext(ctx, d, scanSideRows, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND ($2::bigint=0 OR ordinal<$2) ORDER BY ordinal DESC LIMIT $3`, key, before, limit)
 }
 
 func (d *DB) SideReplay(ctx context.Context, key string) ([]sidequestion.Exchange, error) {
-	rows, err := d.QueryContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND status='completed' ORDER BY ordinal DESC LIMIT 20`, key)
+	out, err := queryListContext(ctx, d, scanSideRows, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND status='completed' ORDER BY ordinal DESC LIMIT 20`, key)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []sidequestion.Exchange{}
-	for rows.Next() {
-		e, err := scanSide(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
-	return out, rows.Err()
+	slices.Reverse(out)
+	return out, nil
 }
+
+func scanSideRows(rows *sql.Rows) (sidequestion.Exchange, error) { return scanSide(rows) }
 
 func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clientID, question string) (*sidequestion.Exchange, bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
@@ -173,7 +152,7 @@ func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clie
 	e, err := scanSide(tx.QueryRowContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND generation=$2 AND client_id=$3`, s.Parent.Key(), generation, clientID))
 	if err == nil {
 		if e.Question != question {
-			return nil, false, fmt.Errorf("cannot reuse the same request ID for a different question")
+			return nil, false, fmt.Errorf("the same request ID cannot be used for different questions")
 		}
 		return &e, false, tx.Commit()
 	}
@@ -283,6 +262,6 @@ AND EXISTS(SELECT 1 FROM side_question_requests r WHERE r.id=$4 AND r.session_ke
 }
 
 func (d *DB) InterruptSideRequests(ctx context.Context) error {
-	_, err := d.ExecContext(ctx, `UPDATE side_question_requests SET status='interrupted',error='Service restarted; response interrupted',sequence=sequence+1 WHERE status='running'`)
+	_, err := d.ExecContext(ctx, `UPDATE side_question_requests SET status='interrupted',error='service restarted; the answer was interrupted',sequence=sequence+1 WHERE status='running'`)
 	return err
 }

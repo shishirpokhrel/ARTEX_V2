@@ -1,50 +1,50 @@
-# Side-Question Long Conversations and Context Budget
+# Side Conversations and Context Budget
 
-Fixed on 2026-09-11. The original implementation treated the character length of the request JSON directly as token count and inherited the main task's 32K output reservation, causing normal side questions to be prematurely rejected when HTML, JS, and tool results were large.
+2026-09-11 fix. The original implementation treated the request JSON's character count directly as tokens and inherited the main task's 32K output reservation, so snapshots with lots of HTML, JS, and tool results would reject normal side questions prematurely.
 
-## Open-Source Reference Checks
+## Open-Source Implementation Review
 
-- [Grok CLI side context](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/agent/agent.ts#L739): Extracts snippets from recent user and assistant text, with a ~2000-character budget and up to 400 characters per message. Does not maintain continuous side-question Q&A history on this path.
-- [Grok CLI standalone request](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/utils/side-question.ts): Independent cancellation signal; output capped at 2048 tokens when supported by the model; no tools provided.
-- [Grok CLI main session compaction](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/agent/compaction.ts): Estimates tokens, preserves recent content, folds new content into the previous summary, and handles cross-turn truncation.
-- [OpenCode session compaction](https://github.com/anomalyco/opencode/blob/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b/packages/core/src/session/compaction.ts): Full request estimation, output/buffer reservation, recent content plus rolling summary, and tool-free summary requests; that implementation defaults to an 8000-token recent budget and a 4096-token summary output limit.
-- [OpenCode overflow recovery](https://github.com/anomalyco/opencode/blob/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b/packages/core/src/session/runner/llm.ts): Attempts overflow recovery only before assistant output begins; the recovered call does not re-enter the same overflow recovery path.
+- [Grok CLI side context](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/agent/agent.ts#L739): excerpts fragments from recent user and assistant text, with a character budget of about 2000 and at most 400 characters per entry. It does not maintain a continuous side Q&A history on this path.
+- [Grok CLI independent request](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/utils/side-question.ts): independent cancellation signal; output capped at 2048 tokens when the model supports it; no tools provided.
+- [Grok CLI main session compaction](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/agent/compaction.ts): estimates tokens, keeps recent content, folds new content into the old summary, and handles cross-turn truncation.
+- [OpenCode session compaction](https://github.com/anomalyco/opencode/blob/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b/packages/core/src/session/compaction.ts): full-request estimation, output/buffer reservation, recent content plus rolling summary, tool-free summary requests; that implementation defaults to a recent budget of 8000 and a summary output cap of 4096 tokens.
+- [OpenCode overflow recovery](https://github.com/anomalyco/opencode/blob/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b/packages/core/src/session/runner/llm.ts): overflow recovery is attempted only when assistant output has not started; the recovered call does not re-enter the same overflow recovery path.
 
-ARTEX adopts the practices of a separate output budget, recent content with rolling summaries, and bounded recovery. It preserves norma v0.3.6's structured messages and tool pairing instead of copying Grok's text-excerpt approach, and does not write OpenCode-style main session compaction events into ARTEX's main transcript.
+ARTEX borrows the independent output budget, recent content plus rolling summary, and bounded recovery. It keeps norma v0.3.6's structured messages and tool pairing, does not copy Grok's text excerpting, and does not write OpenCode's main-session compaction events into the ARTEX main transcript.
 
 ## Request Budget and Execution
 
-- Messages follow norma's per-content-block UTF-8 byte estimation with a 4/3 safety factor, plus overhead for system prompts, tool schemas, and message framing. This estimate is not an exact model token count.
-- Side-question output defaults to at most 8192 tokens and does not exceed the output limit configured on the main request. The service environment variable `ARTEX_BTW_MAX_OUTPUT_TOKENS` can set a limit between 256 and 32768; it does not modify the product's default model or main task parameters.
-- The input budget equals the context window minus the output limit and safety margin; unknown windows default to the platform default of 200K. The safety margin is 5% of the window, clamped between 128 and 8192 tokens.
-- Completed Q&As are loaded in batches of up to 20 pairs in ascending ordinal order. At most 20 raw pairs are retained, with a token budget of at most 1/4 of the input budget and capped at 16K.
-- Excess Q&As are folded into the rolling summary. Summaries include historical attribution and context timestamps; past assistant answers are not treated as new tool evidence, and the latest main snapshot takes precedence on conflicts.
-- If the main context still exceeds the budget, only older messages in the side copy are summarized, keeping up to 8K tokens of recent messages; split points never bisect tool calls and their results. An oversized newest group is summarized as a whole.
-- Summary inputs are split into UTF-8-safe chunks based on the actual remaining window, with a 2048-token output limit; empty, truncated, tool-calling, or over-budget summaries are not cached. A single side question allows at most 12 summary calls under the same 120-second timeout; reaching the cap fails explicitly rather than looping indefinitely.
-- If the model returns a context-overflow error on the first attempt before outputting any text or tool calls, the context is reduced further and retried at most once; if the estimated size does not decrease, recovery stops immediately. Other model errors and partial streamed outputs do not trigger this recovery.
-- All recorded usage—including summaries, failed attempts, and cancellations—is accumulated onto the same side-question request. When a provider does not return usage, zero must still be recorded rather than disguising estimates as actual usage.
+- Messages use norma's per-content-block UTF-8 byte estimate with a 4/3 margin; system prompts, tool schemas, and message framing overhead are also counted. The estimate is not the model's exact token count.
+- Side output defaults to at most 8192 tokens and never exceeds the output cap already set in the main configuration. The service environment variable `ARTEX_BTW_MAX_OUTPUT_TOKENS` can set a cap of 256–32768; it does not modify the product default model or main-task parameters.
+- The input budget is the context window minus the output cap and a safety margin; unknown windows use the platform default of 200K. The safety margin is 5% of the window, with a minimum of 128 and a maximum of 8192 tokens.
+- Successful Q&A exchanges load in ascending ordinal order, at most 20 per batch. At most 20 exchanges are kept verbatim, with a token budget of at most 1/4 of the input budget and no more than 16K.
+- Overflow exchanges are folded into a rolling summary. The summary carries historical provenance and context time; historical assistant answers are not equivalent to new tool evidence, and the latest main snapshot takes precedence in case of conflict.
+- When the main context is still too long, only the older messages in the copy are summarized, keeping at most 8K tokens of recent content; the cut point never splits a tool call from its result. An oversized single group enters the summary as a whole.
+- Summary input is chunked UTF-8-safely according to the actual remaining window, with an output cap of 2048 tokens; empty summaries, truncation, tool calls, or exceeding the summary budget are never written to cache. A single side question makes at most 12 summary calls, under the same 120-second timeout; reaching the cap fails explicitly without looping forever.
+- If the model first returns context overflow and has not yet output text or tool calls, retry at most once after further reduction; if the estimated size did not decrease, recovery stops immediately. Other model errors and partial streamed output do not trigger this recovery.
+- All obtained usage, including summaries, failed attempts, and usage at cancellation, accumulates onto the same side request. When the provider returns no usage, only zero can be recorded; estimates must not be disguised as actual usage.
 
 ## Persistence and UI
 
-`side_question_sessions.memory` stores the summary of older Q&As, the covered ordinal, and the main-context summary cached by snapshot identity. `side_question_requests.context_info` stores the preparation phase, actual replayed pair count, summary usage flags, and budget estimates.
+`side_question_sessions.memory` stores the old Q&A summary, the covered ordinal, and the main-context summary cached by snapshot identity. `side_question_requests.context_info` stores the preparation phase, the actual number of replayed exchanges, summary usage, and budget estimates.
 
-Summaries are only saved while the originating request is still running and its clear generation matches; clearing also wipes the cache so late writes cannot resurrect cleared data. New snapshots do not reuse summaries from old snapshots. Summary fields are saved with v3 task archives; restoring older v3 archives missing these fields initializes empty objects, and v1/v2 remain compatible.
+Summaries are saved only when the original request is still running and the cleanup generation matches; clearing also clears the cache, and late writes do not resurrect cleared data. A new snapshot does not reuse an old snapshot's summary. Summary fields are archived with v3 task archives; when restoring an old v3 archive missing the fields, empty objects are filled in; v1/v2 remain compatible.
 
-POST admits and returns the request first, running preparation and compaction in the background without holding admission locks or database transactions. SSE/history shows preparing, summarizing history, compressing snapshot, and answering phases; compaction failures are persisted as the terminal failed state of that side-question request. The frontend preserves the error and restores the failed question's draft without obscuring the input box with toast notifications; history polling no longer clears submission errors.
+POST accepts and returns the request first; preparation and compression run in the background without holding the admission lock or a database transaction. SSE/history show the preparing, organizing Q&A, compressing copy, and answering phases; a compression failure is saved as the failed terminal state of that side request. The frontend keeps the error and restores the draft of the failed question instead of covering the input box with a floating notification; history polling no longer wipes the submit error.
 
-## Verification Record
+## Validation Record
 
-- 19/20/21/50-pair replay, retention of early conclusions across 20 pairs, and summary cache reuse across restarts: automated tests passed.
-- Oversized Chinese answers and code contexts, chunked request budgets, tool pairing, snapshot immutability, and new-snapshot cache invalidation: automated tests passed.
-- Summary failure/cancellation/truncation/overflow/tool-call handling, clear-race protection, call cap, single overflow recovery, and no-retry on partial streams: automated tests passed.
-- Standalone PostgreSQL pagination, restart recovery, v1/v2/v3 archiving, summary cache and budget metadata archive/restore, older v3 missing new fields, and 20 parent sessions sharing 4 concurrency slots: passed.
-- Go candidate service build, frontend TypeScript check, Biome check on modified components, and Next.js production build in a separate directory: passed.
-- Built-in browser verification using an isolated UI fixture at 1280x720 and 390x844 verified the preparation phases, summary range hints, draft recovery after failure, absence of floating error toasts, zero horizontal overflow, and zero console errors. Temporary fixtures were removed.
-- Read-only replay of existing local Worker snapshots passed the new budget check; for example, Worker #3's 293,085-character snapshot is no longer falsely rejected by local character counting. No external model calls were made in this step.
-- A real-conversation test sending a private Worker snapshot to Grok was rejected by automated approval review, was not executed, and is not counted as passing.
-- On 2026-09-11 at 00:37, the local backend was restarted per user request using the existing database, data directory, and login config. The running binary matches the candidate binary's SHA-256; both the backend and frontend proxy `/api/health` returned healthy.
+- Replay of 19/20/21/50 exchanges, retention of pre-20-exchange old conclusions, summary-cache reuse across restart: automated tests pass.
+- Overlong Chinese answers and code contexts, chunked request budgets, tool pairing, snapshot immutability, new-snapshot cache invalidation: automated tests pass.
+- Summary failure/cancellation/truncation/oversize/tool return, clear race, call cap, single overflow recovery and no retry of partial streams: automated tests pass.
+- Standalone PostgreSQL pagination, restart, v1/v2/v3 archives, summary cache and budget metadata archive restore, old v3 missing new fields, 20 parent sessions sharing four concurrency slots: pass.
+- Go candidate service build, frontend TypeScript check, Biome check of modified components, and Next.js production build in a separate directory: pass.
+- The built-in browser used standalone UI fixtures to verify at 1280×720 and 390×844 the organizing phase, summary scope notice, draft restore after failure, no floating error notifications, no horizontal overflow, and no console errors. Temporary fixtures were removed.
+- Read-only replay of this machine's existing Worker snapshots passed the new budget checks; for example, Worker #3's 293085-character snapshot is no longer wrongly rejected by local character counting. This item made no external model calls.
+- The real conversation test that would have sent private Worker snapshots to Grok this time was rejected by the auto-approval review, was not executed, and does not count as a pass.
+- 2026-09-11 00:37: restarted the local backend at the user's request, keeping the original database, data directory, and login configuration. The running file and the candidate binary have identical SHA-256; `/api/health` returns OK from both the backend and the frontend proxy.
 
-Verification commands (using an isolated test database only):
+Validation commands (standalone test database only):
 
 ```sh
 go test -race ./sidequestion ./db ./server -run 'TestSide|TestCheckpoint|TestSnapshot|TestBuildRequest|TestService|TestMainSide|TestTaskArchive' -count=1
@@ -53,4 +53,4 @@ npx tsc --noEmit
 npm run build -- --webpack
 ```
 
-The frontend production build used a separate copy to avoid overwriting the active preview `.next`. The candidate service binary is at `/private/tmp/artex-btw-budget-candidate`, was copied to `/private/tmp/artex-btw-preview/artex`, and started; the previous binary was backed up as `artex.before-context-budget` in the same directory.
+The frontend production build used a standalone copy to avoid overwriting the `.next` of the current preview. The candidate service is at `/private/tmp/artex-btw-budget-candidate`, copied to `/private/tmp/artex-btw-preview/artex` and started; the original binary is backed up as `artex.before-context-budget` in the same directory.

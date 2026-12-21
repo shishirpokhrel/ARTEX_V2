@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
-# Dev mode: run backend (:8787) + traffic proxy (:8788) alongside frontend next dev (:5173).
-# Frontend proxies /api to backend; Ctrl-C exits all processes together.
+# Dev mode: run the backend (:8787) + traffic proxy (:8788) together with the frontend next dev (:5173).
+# The frontend reverse-proxies /api to the backend; Ctrl-C exits everything.
 #
-# For single-binary (embedded frontend) mode, see the "Single Binary" section in README instead of this script.
+# For the single-binary mode (frontend embedded), see the "Single binary" section of the README; it does not use this script.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Terminate all child processes in this process group (backend + frontend) on exit.
+# On exit, kill all child processes in this process group (backend + frontend).
 cleanup() { kill 0 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 
-# Backend (standard go run, without embedded frontend); concurrent work agent count is configured in "System Settings".
+# Backend (plain go run, frontend not embedded); the concurrent work agent count is configured under "System Settings".
+# Run this script as your own user: the backend then starts with agent isolation degraded, which it logs in a
+# banner and shows in the web UI (agents run as you and can read the keys, config and database credentials).
+# Agent isolation needs Linux and a root server; use the Docker image for it. As root, a failed isolation
+# self-test stops the start (server/isolation.go).
 go run ./cmd/artex -addr :8787 -proxy 127.0.0.1:8788 &
 
-# Frontend hot reload (Vite/Next dev server, proxying /api to :8787).
+# Frontend hot reload (Vite/Next dev server, /api reverse-proxied to :8787).
 ( cd web && npm run dev ) &
 
-echo "[dev] Backend :8787 / Proxy :8788 / Frontend http://localhost:5173  (Ctrl-C to exit)"
+echo "[dev] backend :8787 / proxy :8788 / frontend http://localhost:5173  (Ctrl-C to exit)"
 wait

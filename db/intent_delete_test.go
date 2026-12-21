@@ -37,11 +37,11 @@ func gone(t *testing.T, es *ExplorationStore, id int64) bool {
 	return n == nil
 }
 
-// TestSoftDeleteIntent sets deleted + delete_reason while preserving the node.
+// TestSoftDeleteIntent: soft deletion sets deleted + delete_reason and keeps the node.
 func TestSoftDeleteIntent(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	defer d.Close()
 	expID, err := d.CreateExploration("soft delete", "soft delete")
@@ -55,7 +55,7 @@ func TestSoftDeleteIntent(t *testing.T) {
 	if err := es.SetIntentState(intent, "paused"); err != nil {
 		t.Fatal(err)
 	}
-	summary, err := es.SoftDeleteIntent(intent, "wrong direction")
+	summary, err := es.SoftDeleteIntent(intent, "wrong direction call")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,10 +66,10 @@ func TestSoftDeleteIntent(t *testing.T) {
 	if err != nil || n == nil {
 		t.Fatalf("intent removed by soft delete: n=%+v err=%v", n, err)
 	}
-	if n.State != StateIntentDeleted || n.DeleteReason != "wrong direction" {
-		t.Fatalf("state=%q delete_reason=%q, want deleted/wrong direction", n.State, n.DeleteReason)
+	if n.State != StateIntentDeleted || n.DeleteReason != "wrong direction call" {
+		t.Fatalf("state=%q delete_reason=%q, want deleted/wrong direction call", n.State, n.DeleteReason)
 	}
-	// Open intents can also be soft-deleted.
+	// Open intents may also be soft-deleted.
 	openIntent := mustIntent(t, es, "open intent")
 	if _, err := es.SoftDeleteIntent(openIntent, "direction no longer needed"); err != nil {
 		t.Fatalf("soft delete open intent: %v", err)
@@ -84,11 +84,12 @@ func TestSoftDeleteIntent(t *testing.T) {
 	}
 }
 
-// TestHardDeleteCascadesExclusiveDescendants verifies hard deletion cascades through exclusive descendants down to leaves.
+// TestHardDeleteCascadesExclusiveDescendants: hard deletion cascades along the
+// chain, removing exclusively-owned descendants down to the leaves.
 func TestHardDeleteCascadesExclusiveDescendants(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	defer d.Close()
 	expID, err := d.CreateExploration("hard cascade", "cascade delete")
@@ -100,11 +101,11 @@ func TestHardDeleteCascadesExclusiveDescendants(t *testing.T) {
 
 	// intent1 --yields--> fact1 --derived_from--> intent2 --yields--> fact2 (leaf)
 	intent1 := mustIntent(t, es, "root intent")
-	fact1 := mustNode(t, es, KindFact, "fact 1")
+	fact1 := mustNode(t, es, KindFact, "fact1")
 	mustLink(t, es, intent1, RelYields, fact1)
 	intent2 := mustIntent(t, es, "derived intent")
 	mustLink(t, es, fact1, RelDerivedFrom, intent2)
-	fact2 := mustNode(t, es, KindFact, "fact 2")
+	fact2 := mustNode(t, es, KindFact, "fact2")
 	mustLink(t, es, intent2, RelYields, fact2)
 
 	cleanup, err := es.CancelIntent(intent1)
@@ -121,41 +122,44 @@ func TestHardDeleteCascadesExclusiveDescendants(t *testing.T) {
 	}
 }
 
-// TestHardDeletePreservesSharedAndGoal verifies hard deletion preserves shared descendants (with other parents) and goals.
+// TestHardDeletePreservesSharedAndGoal: hard deletion keeps shared descendants
+// (those with other parents) and goals.
 func TestHardDeletePreservesSharedAndGoal(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	defer d.Close()
-	expID, err := d.CreateExploration("hard preserve", "preserve shared/goal")
+	expID, err := d.CreateExploration("hard preserve", "keep shared/goal")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
 	es := d.Exploration(expID)
 
-	goal, err := es.AddGoal(map[string]any{"text": "compromise admin panel"}, "human")
+	goal, err := es.AddGoal(map[string]any{"text": "take the backend"}, "human")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// intent1 exclusively owns finding (proves goal); intent1 and intentX share fact1 (which derives intent2).
+	// intent1 exclusively owns finding (proves goal); intent1 and intentX share
+	// fact1 (fact1 derives intent2).
 	intent1 := mustIntent(t, es, "intent to delete")
-	intentX := mustIntent(t, es, "side intent")
-	finding := mustNode(t, es, KindFinding, "finding")
+	intentX := mustIntent(t, es, "bypass intent")
+	finding := mustNode(t, es, KindFinding, "vulnerability")
 	mustLink(t, es, intent1, RelYields, finding)
 	mustLink(t, es, finding, RelProves, goal)
 	shared := mustNode(t, es, KindFact, "shared fact")
 	mustLink(t, es, intent1, RelYields, shared)
 	mustLink(t, es, intentX, RelYields, shared)
-	intent2 := mustIntent(t, es, "derived from shared fact")
+	intent2 := mustIntent(t, es, "derived from the shared fact")
 	mustLink(t, es, shared, RelDerivedFrom, intent2)
 
 	cleanup, err := es.CancelIntent(intent1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Only delete intent1 and its exclusive finding; shared (has parent intentX), downstream intent2, and goal are all preserved.
+	// Only intent1 and its exclusively-owned finding are deleted; shared (with
+	// intentX as a parent), its downstream intent2, and the goal are all kept.
 	if cleanup.Intents != 1 || cleanup.Findings != 1 || cleanup.Facts != 0 {
 		t.Fatalf("cleanup=%+v, want 1 intent / 1 finding / 0 fact", cleanup)
 	}

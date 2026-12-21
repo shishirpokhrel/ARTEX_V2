@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"testing"
 	"time"
 )
@@ -18,9 +19,26 @@ func TestParseScopeLine(t *testing.T) {
 		{"1.2.3.4", "ip", false},
 		{"10.0.0.0/8", "", true}, // over-broad IPv4 (< /16)
 		{"198.51.100.0/24", "cidr", false},
+		{"2001:db8::/32", "cidr", false},
+		{"2001:db8::/16", "", true},       // over-broad IPv6 (< /32)
+		{"::ffff:0.0.0.0/96", "", true},   // IPv4-mapped 0.0.0.0/0 bypass
+		{"::ffff:10.0.0.0/104", "", true}, // IPv4-mapped 10.0.0.0/8 bypass
+		{"0:0:0:0:0:ffff::/96", "", true}, // expanded IPv4-mapped 0.0.0.0/0
+		{"::ffff:0.0.0.0/80", "", true},   // covers entire IPv4-mapped space
+		{"::/32", "", true},               // covers entire IPv4-mapped space
+		{"::/80", "", true},               // covers entire IPv4-mapped space
+		{"::ffff:198.51.100.0/120", "cidr", false},
 		{"co.uk", "", true}, // bare public suffix
 		{"not a host", "", true},
 		{"1.2.3.1-1.2.3.9", "", true}, // ranges must be CIDR
+		{"*.example.com", "domain", false},
+		{"https://*.example.co.uk/path", "domain", false},
+		{"*.api.example.com", "", true}, // no rule covers only a subdomain's subdomains
+		{"*.co.uk", "", true},
+		{"*.com", "", true},
+		{"*.1.2.3.4", "", true},
+		{"api.*.example.com", "", true},
+		{"*example.com", "", true},
 	}
 	for _, c := range cases {
 		r, err := ParseScopeLine(c.in)
@@ -37,6 +55,9 @@ func TestParseScopeLine(t *testing.T) {
 		if r.Kind != c.kind {
 			t.Errorf("ParseScopeLine(%q) kind=%q want %q", c.in, r.Kind, c.kind)
 		}
+	}
+	if r, err := ParseScopeLine("::ffff:198.51.100.0/120"); err != nil || r.Net != "198.51.100.0/24" {
+		t.Errorf("ParseScopeLine(IPv4-mapped /120) = (%+v, %v), want Net=198.51.100.0/24", r, err)
 	}
 }
 
@@ -56,15 +77,16 @@ func TestParseAutoScopeLine(t *testing.T) {
 		{name: "ipv4", input: "203.0.113.10", kind: "ip", normalized: "203.0.113.10/32"},
 		{name: "ipv6", input: "2001:db8::10", kind: "ip", normalized: "2001:db8::10/128"},
 		{name: "cidr", input: "198.51.100.0/24", kind: "cidr", normalized: "198.51.100.0/24"},
-		{name: "icp latin", input: "京 ICP备 123号", kind: "icp", normalized: "京icp备123号"},
-		{name: "icp chinese", input: "沪网备案 9988", kind: "icp", normalized: "沪网备案9988"},
+		{name: "icp latin", input: "Bei Jing ICP filing 123", kind: "icp", normalized: "beijingicpfiling123"},
+		{name: "icp chinese", input: "Shanghai network filing 9988", kind: "icp", normalized: "shanghainetworkfiling9988"},
 		{name: "icp domain", input: "icp.example.com", kind: "domain", normalized: "icp.example.com"},
 		{name: "icp url query", input: "https://example.com/path?icp=1", kind: "domain", normalized: "example.com"},
-		// ICP filing numbers do not contain dots: descriptive text mixed with a domain
-		// or version number is classified as a keyword instead of a dead ICP rule.
-		{name: "icp with domain text", input: "备案 www.example.com", kind: "keyword", normalized: "备案 www.example.com"},
-		{name: "icp with version text", input: "Acme Corp ICP v1.0", kind: "keyword", normalized: "acme corp icp v1.0"},
-		{name: "icp fullwidth dot", input: "备案 例．com", kind: "keyword", normalized: "备案 例．com"},
+		// ICP filing numbers contain no dot: descriptive text that has picked up a
+		// domain/version number goes to keyword, otherwise it would be stored as a
+		// dead ICP rule that never matches anything.
+		{name: "icp with domain text", input: "ICP filing www.example.com", kind: "keyword", normalized: "icp filing www.example.com"},
+		{name: "icp with version text", input: "ACME Corp ICP v1.0", kind: "keyword", normalized: "acme corp icp v1.0"},
+		{name: "icp fullwidth dot", input: "ICP filing example\uff0ecom", kind: "keyword", normalized: "icp filing example\uff0ecom"},
 		{name: "keyword", input: "  ACME   Security  ", kind: "keyword", normalized: "acme security"},
 		{name: "colon keyword", input: "ACME: Cloud: Security", kind: "keyword", normalized: "acme: cloud: security"},
 		{name: "empty", input: "  ", wantErr: true},
@@ -75,6 +97,11 @@ func TestParseAutoScopeLine(t *testing.T) {
 		{name: "overbroad cidr", input: "10.0.0.0/8", wantErr: true},
 		{name: "bare suffix", input: "co.uk", wantErr: true},
 		{name: "empty domain label", input: "foo..example.com", wantErr: true},
+		{name: "wildcard domain", input: "*.example.com", kind: "domain", normalized: "example.com"},
+		{name: "wildcard url", input: "https://*.Example.com:8443/", kind: "domain", normalized: "example.com"},
+		{name: "wildcard idn", input: "*.bücher.de", kind: "domain", normalized: "xn--bcher-kva.de"},
+		{name: "wildcard subdomain", input: "*.api.example.com", wantErr: true},
+		{name: "wildcard suffix", input: "*.co.uk", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,7 +178,7 @@ func TestExplicitCompanyAttributionSurvivesScopeRebuild(t *testing.T) {
 		{Kind: "icp", Value: icp},
 		{Kind: "cidr", Value: network},
 	}
-	if added, _, invalid, errs := cs.AddScopeInputs(autoCompany, rules, "test"); added != len(rules) || invalid != 0 {
+	if added, _, invalid, errs := cs.AddScopeInputs(autoCompany, rules, "test", true); added != len(rules) || invalid != 0 {
 		t.Fatalf("AddScopeInputs: added=%d invalid=%d errors=%v", added, invalid, errs)
 	}
 
@@ -173,7 +200,7 @@ func TestExplicitCompanyAttributionSurvivesScopeRebuild(t *testing.T) {
 	// Replacing every matching rule detaches only the automatically-owned row.
 	if _, invalid, errs := cs.UpdateScopeInputs(autoCompany, []ScopeInput{
 		{Kind: "domain", Value: fmt.Sprintf("replacement-%d.invalid", stamp)},
-	}, "test"); invalid != 0 || len(errs) != 0 {
+	}, "test", true); invalid != 0 || len(errs) != 0 {
 		t.Fatalf("UpdateScopeInputs: invalid=%d errors=%v", invalid, errs)
 	}
 	assertCompany(assetID, explicitCompany, "explicit")
@@ -198,7 +225,7 @@ func TestExplicitCompanyAttributionSurvivesScopeRebuild(t *testing.T) {
 	if _, invalid, errs := cs.UpdateScopeInputs(autoCompany, []ScopeInput{
 		{Kind: "domain", Value: domain},
 		{Kind: "icp", Value: icp},
-	}, "test"); invalid != 0 || len(errs) != 0 {
+	}, "test", true); invalid != 0 || len(errs) != 0 {
 		t.Fatalf("restore fallback scope: invalid=%d errors=%v", invalid, errs)
 	}
 	if err := cs.DeleteCompany(explicitCompany); err != nil {
@@ -209,11 +236,11 @@ func TestExplicitCompanyAttributionSurvivesScopeRebuild(t *testing.T) {
 }
 
 func TestParseStructuredCompanyScope(t *testing.T) {
-	icp, err := ParseScopeInput(ScopeInput{Kind: "ICP", Value: " 京ICP 备 123号-1\t"})
+	icp, err := ParseScopeInput(ScopeInput{Kind: "ICP", Value: " Beijing ICP filing 123-1\t"})
 	if err != nil {
 		t.Fatalf("parse ICP: %v", err)
 	}
-	if icp.Kind != "icp" || icp.Value != "京icp备123号-1" {
+	if icp.Kind != "icp" || icp.Value != "beijingicpfiling123-1" {
 		t.Fatalf("unexpected normalized ICP: %+v", icp)
 	}
 	keyword, err := ParseScopeInput(ScopeInput{Kind: "keyword", Value: "  ACME   Security  "})
@@ -231,18 +258,19 @@ func TestParseStructuredCompanyScope(t *testing.T) {
 func TestCompanyICPAttribution(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
-	// Closing the connection must use t.Cleanup and be registered BEFORE data
-	// cleanup: t.Cleanup runs LIFO, so registering Close first ensures it runs
-	// last while the cleanup queries below still have an open connection.
-	// Previously this used `defer d.Close()`, which ran before t.Cleanup on
-	// function return, causing cleanup statements to fail on a closed connection
-	// with errors discarded by `_, _ =`, leaving orphan assets and companies in
-	// the DB. That did not fail immediately, but this test uses
-	// `MAX(companies.id)+1` as a fake TaskID (see suffix below); once it collides
-	// with another test's task ID, assertions expecting "exactly N assets" fail
-	// mysteriously and are very costly to debug.
+	// Closing the connection must go through t.Cleanup and be **registered before
+	// the data cleanup**: t.Cleanup is last-in-first-out, so registering Close
+	// first means it runs last and the cleanup below can still reach the database.
+	// This used to be `defer d.Close()`: defer runs when the function returns,
+	// before t.Cleanup, so the cleanup statements all landed on an **already closed
+	// connection**, and the errors were discarded by `_, _ =` — assets and the
+	// company stayed in the database forever. Leftover rows do not fail
+	// immediately, but this test uses `MAX(companies.id)+1` as a fake TaskID tag
+	// for its assets (see suffix below); once that number collides with another
+	// test's task id, that test's "exactly N assets" assertion fails out of
+	// nowhere — extremely expensive to debug.
 	t.Cleanup(func() { d.Close() })
 
 	var suffix int64
@@ -256,7 +284,8 @@ func TestCompanyICPAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		// Do not swallow errors: failed cleanup pollutes subsequent tests and must surface in this run.
+		// Do not swallow errors: a failed cleanup pollutes later tests and must
+		// surface in this run.
 		if _, err := d.Exec(`DELETE FROM assets WHERE task_ids @> ARRAY[$1]::bigint[]`, suffix); err != nil {
 			t.Errorf("failed to clean up test assets: %v", err)
 		}
@@ -267,15 +296,15 @@ func TestCompanyICPAttribution(t *testing.T) {
 
 	// A keyword can guide an Agent, but must never claim an asset by its name.
 	added, _, invalid, errs := cs.AddScopeInputs(companyID, []ScopeInput{
-		{Kind: "icp", Value: "京 ICP备 998877号"},
+		{Kind: "icp", Value: "Beijing ICP filing 998877"},
 		{Kind: "keyword", Value: "ICP Scope"},
-	}, "unit test")
+	}, "unit test", true)
 	if added != 2 || invalid != 0 || len(errs) != 0 {
 		t.Fatalf("add structured scope: added=%d invalid=%d errors=%v", added, invalid, errs)
 	}
 
 	rootID, err := as.UpsertRootDomain(UpsertRootDomainReq{
-		Domain: fmt.Sprintf("icp-scope-%d.example", suffix), ICP: "京icp备998877号", TaskID: suffix,
+		Domain: fmt.Sprintf("icp-scope-%d.example", suffix), ICP: "beijingicpfiling998877", TaskID: suffix,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -287,7 +316,7 @@ func TestCompanyICPAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 	icpAppID, err := as.UpsertApp(UpsertAppReq{
-		Name: fmt.Sprintf("ICP Matched App %d", suffix), ICP: " 京 ICP备 998877号 ", TaskID: suffix,
+		Name: fmt.Sprintf("ICP Matched App %d", suffix), ICP: " Beijing ICP filing 998877 ", TaskID: suffix,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -318,7 +347,7 @@ func TestCompanyICPAttribution(t *testing.T) {
 func TestCompanyScopeAttribution(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	as := d.Assets()
 	cs := d.Companies()
@@ -328,19 +357,36 @@ func TestCompanyScopeAttribution(t *testing.T) {
 		d.Close()
 		t.Fatalf("startMax: %v", err)
 	}
+	// Remove everything the test creates, or the next pass on the same database
+	// finds this company's scope and attributes its assets to it. Assets first
+	// (they reference the company), then the company; its scope rows cascade.
+	var cid int64
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE id > $1`, startMax)
-		d.Close()
+		defer d.Close()
+		if _, err := d.Exec(`DELETE FROM assets WHERE id > $1`, startMax); err != nil {
+			t.Errorf("cleanup assets: %v", err)
+		}
+		if cid != 0 {
+			if _, err := d.Exec(`DELETE FROM companies WHERE id = $1`, cid); err != nil {
+				t.Errorf("cleanup company %d: %v", cid, err)
+			}
+		}
 	})
 
-	uniq := startMax + 1
-	root := fmt.Sprintf("scopetest%d.com", uniq)
+	// Unique per run: MAX(assets.id) comes back to the same value after cleanup,
+	// so it cannot tell one pass from the next. The in-scope /24 is picked per
+	// run from 198.18.0.0/15 so a scope left by an interrupted run cannot claim
+	// this run's IP.
+	uniq := fmt.Sprintf("%d%d", time.Now().UnixNano(), rand.Uint32())
+	n := rand.IntN(512)
+	cidr := fmt.Sprintf("198.%d.%d.0/24", 18+n/256, n%256)
+	root := fmt.Sprintf("scopetest%s.com", uniq)
 	sub := "api." + root
-	ipIn := "198.51.100.9"
+	ipIn := fmt.Sprintf("198.%d.%d.9", 18+n/256, n%256)
 	ipOut := "203.0.113.9"
-	outDomain := fmt.Sprintf("other%d.net", uniq)
+	outDomain := fmt.Sprintf("other%s.net", uniq)
 
-	cid, _, err := cs.UpsertCompany(fmt.Sprintf("ScopeCo %d", uniq), "")
+	cid, _, err = cs.UpsertCompany(fmt.Sprintf("ScopeCo %s", uniq), "")
 	if err != nil {
 		t.Fatalf("UpsertCompany: %v", err)
 	}
@@ -356,7 +402,7 @@ func TestCompanyScopeAttribution(t *testing.T) {
 		t.Fatalf("pre-scope asset should be unattributed, got %v", *preCompanyID)
 	}
 
-	cs.AddScope(cid, []string{root, "198.51.100.0/24"}, "unit test")
+	cs.AddScope(cid, []string{root, cidr}, "unit test", true)
 
 	mustCid := func(id int64, want int64, label string) {
 		var cID *int64
@@ -404,4 +450,129 @@ func TestCompanyScopeAttribution(t *testing.T) {
 		t.Fatalf("UpsertIP out: %v", err)
 	}
 	mustNil(ipOutID, "out-of-CIDR ip")
+}
+
+// A "*.example.com" line is stored as the example.com domain rule, so it
+// attributes the subdomains just as a plain example.com line does.
+func TestCompanyScopeWildcardAttribution(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	as := d.Assets()
+	cs := d.Companies()
+
+	var startMax int64
+	if err := d.QueryRow(`SELECT COALESCE(MAX(id),0) FROM assets`).Scan(&startMax); err != nil {
+		d.Close()
+		t.Fatalf("startMax: %v", err)
+	}
+	var cid int64
+	t.Cleanup(func() {
+		defer d.Close()
+		if _, err := d.Exec(`DELETE FROM assets WHERE id > $1`, startMax); err != nil {
+			t.Errorf("cleanup assets: %v", err)
+		}
+		if cid != 0 {
+			if _, err := d.Exec(`DELETE FROM companies WHERE id = $1`, cid); err != nil {
+				t.Errorf("cleanup company %d: %v", cid, err)
+			}
+		}
+	})
+
+	uniq := fmt.Sprintf("%d%d", time.Now().UnixNano(), rand.Uint32())
+	root := fmt.Sprintf("wildcardtest%s.com", uniq)
+	cid, _, err = cs.UpsertCompany(fmt.Sprintf("WildcardCo %s", uniq), "")
+	if err != nil {
+		t.Fatalf("UpsertCompany: %v", err)
+	}
+	cs.AddScope(cid, []string{"*." + root}, "unit test", true)
+
+	var domain string
+	if err := d.QueryRow(`SELECT domain FROM company_scope WHERE company_id = $1 AND kind = 'domain'`, cid).Scan(&domain); err != nil {
+		t.Fatalf("read scope: %v", err)
+	}
+	if domain != root {
+		t.Fatalf("stored domain = %q, want %q", domain, root)
+	}
+
+	id, err := as.UpsertSubdomain(UpsertSubdomainReq{Domain: "api." + root})
+	if err != nil {
+		t.Fatalf("UpsertSubdomain: %v", err)
+	}
+	var got *int64
+	d.QueryRow(`SELECT company_id FROM assets WHERE id = $1`, id).Scan(&got)
+	if got == nil || *got != cid {
+		t.Fatalf("api.%s company_id = %v, want %d", root, got, cid)
+	}
+}
+
+func TestCompanyAttributionRequiresOperatorApproval(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+	store, assets := d.Companies(), d.Assets()
+	id, _, err := store.UpsertCompany("Approval Boundary Co", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupCompany(d, id)
+	cases := []struct {
+		kind, value string
+		create      func() (int64, error)
+	}{
+		{"domain", "attribution-boundary.test", func() (int64, error) {
+			return assets.UpsertRootDomain(UpsertRootDomainReq{Domain: "attribution-boundary.test"})
+		}},
+		{"ip", "192.0.2.117", func() (int64, error) { return assets.UpsertIP(UpsertIPReq{IP: "192.0.2.117"}) }},
+		{"cidr", "198.51.100.192/28", func() (int64, error) { return assets.UpsertIP(UpsertIPReq{IP: "198.51.100.199"}) }},
+		{"icp", "ICP Boundary 119", func() (int64, error) {
+			return assets.UpsertApp(UpsertAppReq{Name: "Boundary app", ICP: "icpboundary119"})
+		}},
+	}
+	var inputs []ScopeInput
+	for _, c := range cases {
+		inputs = append(inputs, ScopeInput{Kind: c.kind, Value: c.value})
+	}
+	add := func(approved bool) {
+		t.Helper()
+		_, _, invalid, errs := store.AddScopeInputs(id, inputs, "fixture", approved)
+		if invalid != 0 || len(errs) != 0 {
+			t.Fatal(invalid, errs)
+		}
+	}
+	check := func(stage string, asset int64, kind string, approved bool) {
+		t.Helper()
+		var owner *int64
+		if err := d.QueryRow("SELECT company_id FROM assets WHERE id=$1", asset).Scan(&owner); err != nil {
+			t.Fatal(err)
+		}
+		if approved && (owner == nil || *owner != id) || !approved && owner != nil {
+			t.Errorf("%s: wrong ownership for %s (approved=%t)", stage, kind, approved)
+		}
+	}
+	add(false)
+	var ids []int64
+	for _, c := range cases {
+		asset, err := c.create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Exec("DELETE FROM assets WHERE id=$1", asset)
+		ids = append(ids, asset)
+		check("insert", asset, c.kind, false)
+	}
+	for _, approved := range []bool{false, true} {
+		if approved {
+			add(true)
+		}
+		if err := store.RecomputeAttribution(); err != nil {
+			t.Fatal(err)
+		}
+		for i, c := range cases {
+			check("rebuild", ids[i], c.kind, approved)
+		}
+	}
 }

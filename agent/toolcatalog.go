@@ -3,79 +3,89 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"sync"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// This file turns built-in tools from code-only definitions into an enumerable
-// catalog that can be overridden from the DB:
-//   - BuiltinToolSeeds(): expands the built-in tool sets of execution agents into
-//     seed records (key + description + parameter schema + default bound agents)
-//     for idempotent seeding into the tools table on server startup.
-//   - ToolResolve hook: at runtime, filters assembled tools per agent, overrides
-//     descriptions/schemas, and injects parameter defaults based on rows in the
-//     DB tools table. The key/handler always stay in code; the DB only modifies
-//     prose and default values.
-// The handler (Call behavior) always comes from code — the DB cannot alter it,
-// only the model-facing descriptions and default arguments.
+// This file turns the "built-in tools" from pure code into an enumerable,
+// DB-overridable catalog:
+//   - BuiltinToolSeeds(): expands the three execution agents' built-in tool sets
+//     into seed records (key + description + parameter schema + the agents they
+//     bind to by default), for the server to idempotently seed into the tools table
+//     on startup.
+//   - The ToolResolve hook: at runtime, post-processes the assembled tools against
+//     the tools rows in the DB ("filter by agent + override description/schema +
+//     inject parameter defaults"). key/handler stay in the code layer; the DB only
+//     changes the "prose and default values".
+// The handler (Call behavior) always comes from code — the DB can't change it, only
+// the descriptions and default inputs the model sees.
 
-// ToolSeed is a seedable snapshot of a built-in tool: Key is CoreTool.Name()
-// (permanently bound to the handler, read-only in the UI), Desc/Schema come from
-// the code-level tool definition, and Agents lists which agents receive it by default.
+// ToolSeed is a seedable snapshot of a built-in tool: Key is CoreTool.Name() (hard
+// bound to the handler, read-only in the UI); Desc/Schema come from the tool
+// definition in code; Agents lists the agents it is given to by default.
 type ToolSeed struct {
 	Key    string         // = CoreTool.Name(), primary key, immutable
-	Desc   string         // Top-level description (overridable in UI)
-	Schema map[string]any // Parameter JSON Schema (structure read-only; description/default editable in UI)
-	Agents []string       // Default bound agent keys (worker/planner/mainagent)
+	Desc   string         // top-level description (overridable in the UI)
+	Schema map[string]any // parameter JSON-Schema (structure read-only; description/default editable in the UI)
+	Agents []string       // agent keys bound by default (worker/planner/mainagent)
 }
 
-// builtinToolsByAgent constructs each execution agent's domain tool set using a
-// read-only shell ToolSet (nil stores). Tool constructors only capture closures
-// in Spec without dereferencing stores during construction, so nil is safe —
-// these tools are only used here to read Name()/Description()/InputSchema() and
-// are never called.
+// builtinToolsByAgent builds each execution agent's domain tool set with a
+// "read-only shell" ToolSet (nil stores). The tool constructors only stuff closures
+// into Spec and never dereference the store at construction time, so nil is safe —
+// these tools are used here only to read Name()/Description()/InputSchema(), never
+// Call.
 //
-// Deliberately excludes generic SDK tools actool.DefaultTools() (Read/Write/Edit/
-// MultiEdit/LS/Glob/Grep/Bash): every agent always has them without binding choices,
-// and most of their instructions live in Prompt() (this table only overrides
-// Description(), which would cause misleading partial overrides). Not seeding them
-// means no DB row, so ToolResolve passes them through untouched, preserving prior
-// behavior. Only ARTEX's own domain tools are managed in the table.
+// Deliberately EXCLUDES the SDK general tools actool.DefaultTools() (Read/Write/
+// Edit/MultiEdit/LS/Glob/Grep/Bash): whether an agent receives them is decided
+// by its role in code (execution agents — planner/worker/pentest/custom — get
+// them; pure orchestration agents — auto and mainagent — do not), and most of
+// their documentation lives in Prompt() (this table only covers Description(),
+// which would create misleading half-coverage). Not seeded → no DB row →
+// ToolResolve passes them through untouched for agents whose base includes them.
+// Only artex's own domain tools enter the table as manageable.
 func builtinToolsByAgent() map[string][]actool.CoreTool {
 	ts := NewToolSet(nil, "")
 	return map[string][]actool.CoreTool{
 		"mainagent": ts.MainAgentTools(),
 		"planner":   ts.PlannerTools(),
 		"worker":    ts.WorkerTools(),
-		// goals (goal decomposer) binds set_goals + set_constraints by default to write
-		// decomposed goals and extracted operational constraints to the DB. Shares the
-		// same managed tools with mainagent; description/schema and agent bindings are editable in the web UI.
+		// goals (the goal decomposer) binds set_goals + set_constraints by default: it
+		// uses them to write the decomposed goals and extracted operation constraints
+		// into the store. Shares the same managed tools with mainagent; the web UI can
+		// edit description/schema and check them per agent.
 		"goals": {ts.setGoals(), ts.setConstraints()},
-		// auto binds vulnerability reporting + asset management tools by default; other domain tools can be toggled in the UI.
-		// New DBs get this from seeding; existing DBs are migrated by seedAutoDefaultBindings.
-		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
-		// pentest (standalone pentest agent) binds: list assets / insert assets / report findings / list findings / list companies.
-		// New DBs get this from seeding; existing DBs are migrated by seedPentestDefaultBindings.
-		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies()},
+		// auto binds the orchestration/goal/constraint + finding/asset tools by default;
+		// other domain tools can be checked on demand in the UI.
+		// New databases are seeded from here; old databases are migrated by seedAutoDefaultBindings
+		// and seedAutoGoalConstraintBindings.
+		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies(), ts.setGoals(), ts.setConstraints()},
+		// pentest (solo pentest agent) binds by default: list assets / insert assets /
+		// report finding / list findings / list companies.
+		// New databases are seeded from here; old databases are migrated by seedPentestDefaultBindings.
+		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.saveTaskCredential(), ts.listTaskCredentials()},
 	}
 }
 
-// defaultUnbound lists system tools that still enter the catalog (visible in the
-// web UI and manually bindable per agent), but are bound to NO agents by default —
-// ToolResolve drops tools with empty bindings for all agents, requiring explicit opt-in.
-// They remain in an agent's base tool set (e.g. goal_met in PlannerTools) for two
-// reasons: so seeding can construct them to obtain desc/schema, and so ToolResolve
-// can retain them at runtime once a user manually binds them back.
+// defaultUnbound: these system tools still enter the catalog (visible in the web
+// UI, manually checkable per agent), but are [bound to no agent] by default —
+// ToolResolve drops tools with empty bindings for all agents; they need explicit
+// opt-in. They still stay in some agent's base tool set (e.g. goal_met in
+// PlannerTools): first so the seed can construct them to obtain desc/schema, second
+// so that after the user manually binds them back, ToolResolve can keep them at
+// runtime because the base set has them.
 //
-// goal_met: bypasses per-goal prove_goal and globally declares the entire task complete;
-// it carries high weight and false-positive risk, and duplicates "prove_goal on the
-// last goal -> auto-finish", so it is unbound by default and can be bound manually when needed.
+// goal_met: bypasses per-goal prove_goal and directly declares [the whole task
+// complete] from the global level — heavyweight with misjudgment risk, and
+// redundant with "prove_goal marks the last goal → automatic completion", so it is
+// given to no agent by default; bind it manually when needed.
 var defaultUnbound = map[string]bool{"goal_met": true}
 
-// BuiltinToolSeeds deduplicates and merges each agent's built-in tool set into a
-// seed list: tools sharing a name (such as list_assets across multiple agents) are
-// merged into one entry with the union of Agents; tools in defaultUnbound have
-// their bindings forced to empty.
+// BuiltinToolSeeds dedupes and merges each agent's built-in tool set into the seed
+// list: tools with the same name (e.g. list_assets, which several agents have)
+// merge into one record, with Agents as the union; tools in defaultUnbound are
+// force-bound to empty.
 func BuiltinToolSeeds() []ToolSeed {
 	byAgent := builtinToolsByAgent()
 	order := []string{"mainagent", "goals", "planner", "worker", "auto", "pentest"}
@@ -103,7 +113,7 @@ func BuiltinToolSeeds() []ToolSeed {
 		a := m[k]
 		agents := a.agents
 		if defaultUnbound[k] {
-			agents = []string{} // Included in catalog and manually bindable, but unbound by default (stored as [] instead of null, consistent with other tools)
+			agents = []string{} // enters the catalog, manually bindable, but given to no agent by default (stored as [] rather than null, consistent with other tools)
 		}
 		out = append(out, ToolSeed{
 			Key:    k,
@@ -115,12 +125,34 @@ func BuiltinToolSeeds() []ToolSeed {
 	return out
 }
 
-// ToolResolve, if set, post-processes an agent's fully-assembled tool list against
+// ToolResolveFunc is the ToolResolve hook. If set, it post-processes an agent's
+// fully-assembled tool list against
 // the DB tools table: it drops tools not bound to this agent (or globally disabled)
 // and wraps the rest so the model sees the DB-overridden description/schema and
-// default arguments get injected. Tools with no matching DB row (MCP/skill/host tools like
-// traffic) pass through untouched. nil = tools unchanged. Wired in server/assembly.go.
-var ToolResolve func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool
+// default inputs get injected. Tools with no matching DB row (MCP/skill/host tools
+// like traffic) pass through untouched. nil = tools unchanged. Wired in
+// server/assembly.go.
+type ToolResolveFunc func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool
+
+// Guarded like toolAugment: wiring can run while tasks assemble tools.
+var (
+	toolResolveMu sync.RWMutex
+	toolResolve   ToolResolveFunc
+)
+
+// SetToolResolve installs (or, with nil, removes) the ToolResolve hook.
+func SetToolResolve(f ToolResolveFunc) {
+	toolResolveMu.Lock()
+	toolResolve = f
+	toolResolveMu.Unlock()
+}
+
+// ToolResolve returns the current ToolResolve hook, or nil when none is set.
+func ToolResolve() ToolResolveFunc {
+	toolResolveMu.RLock()
+	defer toolResolveMu.RUnlock()
+	return toolResolve
+}
 
 // DecorateTool wraps t so Description()/InputSchema() report the DB overrides and
 // Call() injects scalar parameter defaults (from schema's "default" props) whenever
@@ -132,6 +164,18 @@ func DecorateTool(t actool.CoreTool, desc string, schema map[string]any) actool.
 	}
 	if len(schema) == 0 {
 		schema = t.InputSchema()
+	}
+	if t.Name() == "list_goals" {
+		schema = listGoalsSchema()
+	}
+	if t.Name() == "record_fact" {
+		schema = RepairRecordFactSchema(schema)
+	}
+	if t.Name() == "record_coverage" {
+		if desc == legacyRecordCoverageDescription {
+			desc = t.Description()
+		}
+		schema = repairCoverageSchema(schema)
 	}
 	return &overriddenTool{CoreTool: t, desc: desc, schema: schema}
 }
@@ -148,13 +192,22 @@ type overriddenTool struct {
 func (o *overriddenTool) Description() string         { return o.desc }
 func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
 
+// AcceptsRawInput forwards the wrapped tool's opt-out of the harness schema
+// check (record_fact validates its own input); the embedded interface alone
+// would hide it from the harness's type assertion.
+func (o *overriddenTool) AcceptsRawInput() bool {
+	r, ok := o.CoreTool.(interface{ AcceptsRawInput() bool })
+	return ok && r.AcceptsRawInput()
+}
+
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
 }
 
 // injectDefaults fills scalar parameter defaults declared in the (possibly edited)
 // schema into the input JSON whenever the model omitted the field or left it empty/
-// null. Structure (names/types/required) is untouched — only default values are merged in.
+// null. Structure (names/types/required) is untouched — only default values are
+// merged in.
 func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
 	defs := scalarDefaults(schema)
 	if len(defs) == 0 {

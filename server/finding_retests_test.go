@@ -38,7 +38,7 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	t.Helper()
 	dsn, _, err := db.DSN()
 	if err != nil {
-		t.Skip("test postgres not configured")
+		db.SkipPGUnavailable(t, err)
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {
@@ -51,20 +51,22 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	if err := s.seedFindingRetester(); err != nil {
 		t.Fatal(err)
 	}
-	fid, err := pg.AddFinding(0, 0, "retest-server", "Retest test", "high", "summary", "original proof", "worker", nil)
+	fid, err := pg.AddFinding(0, 0, "retest-server", "retest test", "high", "summary", "original proof", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldAugment, oldResolve, oldPrompt := agent.ToolAugment, agent.ToolResolve, agent.PromptOverride
-	agent.ToolAugment = func(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+	oldAugment, oldResolve, oldPrompt := agent.ToolAugment(), agent.ToolResolve(), agent.PromptOverride()
+	agent.SetToolAugment(func(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		return s.findingRetestTools(), agent.DeferredInfo{}, func() {}
-	}
-	agent.ToolResolve = nil
-	agent.PromptOverride = func(string) (string, bool) { return agent.RetesterDefaultPrompt, true }
+	})
+	agent.SetToolResolve(nil)
+	agent.SetPromptOverride(func(string) (string, bool) { return agent.RetesterDefaultPrompt, true })
 	t.Cleanup(func() {
 		cancel()
 		waitRetestIdle(t, s)
-		agent.ToolAugment, agent.ToolResolve, agent.PromptOverride = oldAugment, oldResolve, oldPrompt
+		agent.SetToolAugment(oldAugment)
+		agent.SetToolResolve(oldResolve)
+		agent.SetPromptOverride(oldPrompt)
 		_, _ = pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
 		_, _ = pg.DeleteFinding(fid)
 		pg.Close()
@@ -145,7 +147,7 @@ func TestRetestActiveStatusLifecycle(t *testing.T) {
 		}
 		check("running", c.ID)
 		if terminal == "completed" {
-			if err := s.m.pg.RecordFindingRetestResult(t.Context(), c.ID, "fixed", "summary", "proof"); err != nil {
+			if err := s.m.pg.RecordFindingRetestResult(t.Context(), c.ID, "fixed", "summary", "proof", "benign control request returned 200"); err != nil {
 				t.Fatal(err)
 			}
 			check("running", c.ID) // A staged verdict is still running until the turn ends.
@@ -177,14 +179,14 @@ func TestRetestHTTPThroughConversationAndTools(t *testing.T) {
 			if !bytes.Contains(serialized, []byte("original proof")) {
 				t.Error("agent did not receive source evidence")
 			}
-			name, input = "record_finding_retest_result", `{"verdict":"inconclusive","summary":"Missing test login session","evidence":"Checked original evidence; currently missing a valid login session, unable to confirm fix status."}`
+			name, input = "record_finding_retest_result", `{"verdict":"inconclusive","summary":"missing test login state","evidence":"checked the original evidence; no valid login state is currently available, so the fix status cannot be confirmed."}`
 		}
 		if n > 2 {
-			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("Retest verdict saved")}}, "end_turn", llm.Usage{}, nil
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("retest conclusion saved")}}, "end_turn", llm.Usage{}, nil
 		}
 		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: strconv.Itoa(int(n)), Name: name, Input: json.RawMessage(input)}}}, "tool_use", llm.Usage{}, nil
 	}})
-	w := retestRequest(s.startFindingRetest, "POST", fid, `{"notes":"Verify original endpoint only"}`)
+	w := retestRequest(s.startFindingRetest, "POST", fid, `{"notes":"only verify the original interface"}`)
 	if w.Code != 202 {
 		t.Fatalf("create: %d %s", w.Code, w.Body)
 	}
@@ -232,7 +234,7 @@ func TestRetestStopsFailuresAndNoVerdict(t *testing.T) {
 				if mode == "failure" {
 					return llm.Message{}, "", llm.Usage{}, errors.New("test model failed")
 				}
-				return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("Verdict not saved")}}, "end_turn", llm.Usage{}, nil
+				return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("conclusion not saved")}}, "end_turn", llm.Usage{}, nil
 			}})
 			w := retestRequest(s.startFindingRetest, "POST", fid, `{}`)
 			if w.Code != 202 {
@@ -266,9 +268,9 @@ func TestRetestFixedUpdatesFindingThroughConversation(t *testing.T) {
 	var calls atomic.Int32
 	setRetestProvider(s, retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		if calls.Add(1) == 1 {
-			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"Fix verified","evidence":"Original trigger condition no longer works; normal control request still succeeds."}`)}}}, "tool_use", llm.Usage{}, nil
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"fix is effective","evidence":"the original trigger condition no longer works; the normal control remains usable.","negative_control":"GET /orders/1 as the owner returned 200"}`)}}}, "tool_use", llm.Usage{}, nil
 		}
-		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("Verdict saved")}}, "end_turn", llm.Usage{}, nil
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("conclusion saved")}}, "end_turn", llm.Usage{}, nil
 	}})
 	w := retestRequest(s.startFindingRetest, "POST", fid, `{}`)
 	if w.Code != http.StatusAccepted {
@@ -292,7 +294,7 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 		id   int64
 		body string
 		code int
-	}{{0, `{}`, 400}, {fid, `{`, 400}, {fid, `{"notes":"` + strings.Repeat("文", 4001) + `"}`, 400}, {999999999, `{}`, 404}, {fid, `{}`, 503}} {
+	}{{0, `{}`, 400}, {fid, `{`, 400}, {fid, `{"notes":"` + strings.Repeat("x", 4001) + `"}`, 400}, {999999999, `{}`, 404}, {fid, `{}`, 503}} {
 		w := retestRequest(s.startFindingRetest, "POST", tc.id, tc.body)
 		if w.Code != tc.code {
 			t.Fatalf("code=%d want=%d %s", w.Code, tc.code, w.Body)
@@ -303,7 +305,7 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 		t.Fatal("invalid request created state")
 	}
 	for _, tool := range s.findingRetestTools() {
-		res, err := tool.Call(t.Context(), json.RawMessage(`{"verdict":"fixed","summary":"x","evidence":"y"}`), nil)
+		res, err := tool.Call(t.Context(), json.RawMessage(`{"verdict":"fixed","summary":"x","evidence":"y","negative_control":"z"}`), nil)
 		if err != nil || !res.IsError {
 			t.Fatal("unassociated conversation accepted", tool.Name(), res, err)
 		}
@@ -327,4 +329,68 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 		t.Fatal("seed overwrote prompt", prompt, err)
 	}
 	_, _ = s.m.pg.SavePrompt(a.ID, agent.RetesterDefaultPrompt, "restore", "test")
+}
+
+func TestRetestRecordsEquivalentNegativeControl(t *testing.T) {
+	s, fid := newRetestServer(t)
+
+	// Simulate a pre-existing DB whose record_finding_retest_result schema lacked
+	// negative_control; seedFindingRetester must upgrade it idempotently.
+	if _, err := s.m.pg.Exec(`UPDATE tools SET schema = schema #- '{properties,negative_control}' WHERE key='record_finding_retest_result'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.seedFindingRetester(); err != nil {
+		t.Fatal(err)
+	}
+	var hasNegProp bool
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(schema->'properties','{}'::jsonb) ? 'negative_control' FROM tools WHERE key='record_finding_retest_result'`).Scan(&hasNegProp); err != nil || !hasNegProp {
+		t.Fatalf("expected existing DB schema to gain negative_control, got hasNegProp=%v err=%v", hasNegProp, err)
+	}
+
+	var calls atomic.Int32
+	setRetestProvider(s, retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		switch calls.Add(1) {
+		case 1:
+			// Empty evidence must still be rejected even when negative_control is provided.
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
+				Type:  llm.BlockToolUse,
+				ID:    "neg-empty-evidence",
+				Name:  "record_finding_retest_result",
+				Input: json.RawMessage(`{"verdict":"fixed","summary":"fixed","evidence":"   ","negative_control":"GET /orders/1 returned 200"}`),
+			}}}, "tool_use", llm.Usage{}, nil
+		case 2:
+			// Oversized negative_control must be rejected cleanly.
+			huge := strings.Repeat("a", 4001)
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
+				Type:  llm.BlockToolUse,
+				ID:    "neg-too-long",
+				Name:  "record_finding_retest_result",
+				Input: json.RawMessage(`{"verdict":"reproduced","summary":"still vulnerable","evidence":"payload returned admin row","negative_control":"` + huge + `"}`),
+			}}}, "tool_use", llm.Usage{}, nil
+		case 3:
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
+				Type:  llm.BlockToolUse,
+				ID:    "neg-valid",
+				Name:  "record_finding_retest_result",
+				Input: json.RawMessage(`{"verdict":"reproduced","summary":"still vulnerable","evidence":"GET /orders/2 as user_a returned user_b order","negative_control":"GET /orders/1 as user_a returned only own order; GET /orders/999 returned 404"}`),
+			}}}, "tool_use", llm.Usage{}, nil
+		default:
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("retest saved with negative control")}}, "end_turn", llm.Usage{}, nil
+		}
+	}})
+	w := retestRequest(s.startFindingRetest, "POST", fid, `{}`)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	waitRetestIdle(t, s)
+	rows, err := s.m.pg.ListFindingRetests(fid)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("retests=%+v err=%v", rows, err)
+	}
+	if rows[0].Verdict != "reproduced" {
+		t.Fatalf("verdict=%q, want reproduced", rows[0].Verdict)
+	}
+	if !strings.Contains(rows[0].Evidence, "### Equivalent negative control\nGET /orders/1 as user_a returned only own order") {
+		t.Fatalf("negative control missing from stored evidence: %q", rows[0].Evidence)
+	}
 }
