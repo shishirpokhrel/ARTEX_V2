@@ -723,8 +723,11 @@ var (
 	// Only curl parses these as values: wget's -T is a timeout and its -d is
 	// debug output, and HTTPie and xh use -d for download and -F for
 	// follow-redirects, so this stays scoped to a curl invocation.
-	curlShortBodyRe      = regexp.MustCompile(`\bcurl(?:ie)?\b[^;&|]*\s-[0-46BGIJLMNORSVZafgijklnpqsv#]*[dFT]`)
-	mutatingScriptCallRe = regexp.MustCompile(`(?i)(?:\.(?:post|put|patch|delete)\s*\(|http\.Post|method\s*[=:]\s*["'](?:POST|PUT|PATCH|DELETE)["']|urlopen\s*\([^)]*data\s*=)`)
+	curlShortBodyRe = regexp.MustCompile(`\bcurl(?:ie)?\b[^;&|]*\s-[0-46BGIJLMNORSVZafgijklnpqsv#]*[dFT]`)
+	// A urlopen body is not matched here: data= inside the quoted URL is
+	// query text, not an argument, and only the argument scan in
+	// scriptPositionalMethodMutating tells the two apart.
+	mutatingScriptCallRe = regexp.MustCompile(`(?i)(?:\.(?:post|put|patch|delete)\s*\(|http\.Post|method\s*[=:]\s*["'](?:POST|PUT|PATCH|DELETE)["'])`)
 	// The option sequence must consume the values of value-taking options
 	// (--timeout 5, -a user:pass), or the value is read as the first
 	// positional and an explicit method after it is missed. Parsed commands
@@ -1439,6 +1442,12 @@ func commandMatchesMutatingHTTP(prog string, rest []callWord, shallow string, st
 		if (p == "curl" || p == "curlie") && curlShortBodyRe.MatchString(shallow) {
 			return true
 		}
+		// A config file, an abbreviated long option and a curl --expand-
+		// form send the same mutating request under spellings the literal
+		// patterns above do not match.
+		if configFileOrAbbreviatedOptionMutating(p, rest) {
+			return true
+		}
 		return false
 	}
 	if isScriptInterpreter(p) {
@@ -1450,7 +1459,14 @@ func commandMatchesMutatingHTTP(prog string, rest []callWord, shallow string, st
 		return false
 	}
 	// find's -exec and GNU parallel's command list keep their child as a
-	// separate argv, which the shell parser never descends into.
+	// separate argv, which the shell parser never descends into. A substitution
+	// keeps its place there, so `parallel -P $(nproc) curl` still has an operand
+	// between -P and curl.
+	if stmt != nil {
+		if _, ok := stmt.Cmd.(*syntax.CallExpr); ok {
+			shallow = renderStmtSubst(stmt, substPlaceholder)
+		}
+	}
 	return mutatingThroughExecWrapper(shallow)
 }
 
@@ -1670,7 +1686,7 @@ func isCommandWrapperName(prog string) bool {
 }
 
 func scriptPayloadMatchesMutatingHTTP(prog, payload string, depth int) bool {
-	if mutatingScriptCallRe.MatchString(payload) || oneLinerNamesMutatingCall(payload) || curlShortBodyRe.MatchString(payload) {
+	if mutatingScriptCallRe.MatchString(payload) || oneLinerNamesMutatingCall(payload) || scriptPositionalMethodMutating(payload) || curlShortBodyRe.MatchString(payload) || configFileTextMutating(payload) {
 		return true
 	}
 	if depth >= 3 {
@@ -1749,8 +1765,10 @@ func textMatchesMutatingHTTP(text string) bool {
 		mutatingRawRequestLineRe.MatchString(text) ||
 		mutatingBodyFlagRe.MatchString(text) ||
 		curlShortBodyRe.MatchString(text) ||
+		configFileTextMutating(text) ||
 		mutatingScriptCallRe.MatchString(text) ||
 		oneLinerNamesMutatingCall(text) ||
+		scriptPositionalMethodMutatingShallow(text) ||
 		httpieMutatingRe.MatchString(text)
 }
 
@@ -2175,6 +2193,12 @@ func renderWordUnquotedShallow(w *syntax.Word) string {
 }
 
 func renderWordShallow(w *syntax.Word) string {
+	return renderWordSubst(w, "")
+}
+
+// renderWordSubst renders a word with subst in place of each command or process
+// substitution.
+func renderWordSubst(w *syntax.Word, subst string) string {
 	if w == nil {
 		return ""
 	}
@@ -2183,13 +2207,13 @@ func renderWordShallow(w *syntax.Word) string {
 	for _, part := range w.Parts {
 		switch p := part.(type) {
 		case *syntax.CmdSubst, *syntax.ProcSubst:
-			continue
+			sb.WriteString(subst)
 		case *syntax.DblQuoted:
 			sb.WriteByte('"')
 			for _, qp := range p.Parts {
 				switch qp.(type) {
 				case *syntax.CmdSubst, *syntax.ProcSubst:
-					continue
+					sb.WriteString(subst)
 				default:
 					_ = printer.Print(&sb, qp)
 				}
@@ -2203,6 +2227,10 @@ func renderWordShallow(w *syntax.Word) string {
 }
 
 func renderStmtShallow(stmt *syntax.Stmt) string {
+	return renderStmtSubst(stmt, "")
+}
+
+func renderStmtSubst(stmt *syntax.Stmt, subst string) string {
 	if stmt == nil {
 		return ""
 	}
@@ -2210,16 +2238,16 @@ func renderStmtShallow(stmt *syntax.Stmt) string {
 	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok {
 		for _, a := range call.Assigns {
 			if a.Name != nil && a.Value != nil {
-				parts = append(parts, a.Name.Value+"="+renderWordShallow(a.Value))
+				parts = append(parts, a.Name.Value+"="+renderWordSubst(a.Value, subst))
 			}
 		}
 		for _, w := range call.Args {
-			parts = append(parts, renderWordShallow(w))
+			parts = append(parts, renderWordSubst(w, subst))
 		}
 	}
 	for _, r := range stmt.Redirs {
 		if r.Hdoc != nil {
-			parts = append(parts, renderWordShallow(r.Hdoc))
+			parts = append(parts, renderWordSubst(r.Hdoc, subst))
 		}
 	}
 	return strings.Join(parts, " ")
@@ -3533,6 +3561,13 @@ func classifyHTTPActionOther(toolName string, input json.RawMessage, renderedTex
 			addHost(t.Host)
 		}
 	}
+	if inner, innerInput, _ := UnwrapExtraTool(toolName, input); inner == "py_exec" {
+		// The JSON text escapes the quotes that the patterns for scripts need, so
+		// the code is read decoded, as the script of python3 -c is.
+		code := declaredFields(innerInput).Code
+		return hosts, scriptPayloadMatchesMutatingHTTP("python", code, 0) ||
+			mutatingRawRequestLineRe.MatchString(code) || mutatingMethodOverrideRe.MatchString(code)
+	}
 	if renderedText != "" {
 		extractHostsFromText(renderedText, addHost)
 	}
@@ -3542,6 +3577,31 @@ func classifyHTTPActionOther(toolName string, input json.RawMessage, renderedTex
 	}
 	mutating = textMatchesMutatingHTTP(text) || mutatingThroughExecWrapper(text)
 	return hosts, mutating
+}
+
+// LeaseConflictError is the structured coordination error returned when a
+// mutating call conflicts with another intent's active per-host mutation lease.
+// Its model-facing text includes the holder intent summary, so Dreamer marks the
+// resulting activity with coordination_error metadata and excludes it.
+type LeaseConflictError struct {
+	Host                    string
+	HolderIntentID          int64
+	HolderIntentSummary     string
+	AgeSeconds              int64
+	LastHeartbeatAgeSeconds int64
+	TTLSeconds              int64
+}
+
+func (e *LeaseConflictError) Error() string {
+	summaryNote := ""
+	if summary := SanitizeLeaseSummary(e.HolderIntentSummary); summary != "" {
+		summaryNote = fmt.Sprintf(" (%q)", summary)
+	}
+	return fmt.Sprintf(
+		"mutation lease for host %s is held by intent #%d%s (held %ds, last heartbeat %ds ago, ttl %ds); "+
+			"call lease_status or wait_for_lease (never sleep in Bash), do read-only work on this host, or report blocked if it remains stuck",
+		e.Host, e.HolderIntentID, summaryNote, e.AgeSeconds, e.LastHeartbeatAgeSeconds, e.TTLSeconds,
+	)
 }
 
 // CheckStatefulTool enforces the pre-mutation baseline gate and per-(task, host)
@@ -3560,15 +3620,16 @@ func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessa
 		return nil
 	}
 	if acquired, conflictHost, st := g.acquireMutationLeasesStatus(actor.TaskID, mutationHosts, actor.IntentID, actor.IntentSummary); !acquired {
-		summaryNote := ""
-		if summary := SanitizeLeaseSummary(st.HolderIntentSummary); summary != "" {
-			summaryNote = fmt.Sprintf(" (%q)", summary)
+		err := &LeaseConflictError{
+			Host:                    conflictHost,
+			HolderIntentID:          st.HolderIntentID,
+			HolderIntentSummary:     st.HolderIntentSummary,
+			AgeSeconds:              st.AgeSeconds,
+			LastHeartbeatAgeSeconds: st.LastHeartbeatAgeSeconds,
+			TTLSeconds:              st.TTLSeconds,
 		}
-		return fmt.Errorf(
-			"mutation lease for host %s is held by intent #%d%s (held %ds, last heartbeat %ds ago, ttl %ds); "+
-				"call lease_status or wait_for_lease (never sleep in Bash), do read-only work on this host, or report blocked if it remains stuck",
-			conflictHost, st.HolderIntentID, summaryNote, st.AgeSeconds, st.LastHeartbeatAgeSeconds, st.TTLSeconds,
-		)
+		markCoordinationError(ctx, toolName, err.Error())
+		return err
 	}
 	return nil
 }
