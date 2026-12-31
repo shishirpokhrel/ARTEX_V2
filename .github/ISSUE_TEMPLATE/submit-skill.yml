@@ -1,0 +1,34 @@
+name: Submit a Security / Engineering Skill
+description: Propose or contribute a new SKILL.md playbook for ARTEX V2
+title: "[New Skill]: <skill-name>"
+labels: ["skill-request", "enhancement"]
+body:
+  - type: input
+    id: skill_name
+    attributes:
+      label: Skill Name (kebab-case)
+      placeholder: "e.g., oauth2-pkce-audit"
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Web Application & Vulnerability Verification
+        - API, GraphQL, gRPC & Webhook Security
+        - Authentication, Identity & Session Security
+        - Cloud, Containers, Kubernetes & IaC
+        - Network, Infrastructure, OS & Active Directory
+        - Code Audit, Supply Chain, AI & Mobile Security
+        - Pentest Operations, Triage, Compliance & Detection
+        - Engineering, Architecture, QA & Reliability
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Skill Scope & Safe Verification Guardrails
+      description: What does this skill verify, and what safety boundaries should agents follow?
+    validations:
+      required: true

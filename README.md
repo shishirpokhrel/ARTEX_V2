@@ -1,30 +1,95 @@
 <div align="center">
 
-<img src="web/public/logo.svg" width="84" alt="ARTEX logo" />
+<img src="web/public/logo.svg" width="84" alt="ARTEX V2 logo" />
 
-# ARTEX
+# ARTEX V2
 
-**Autonomous penetration testing that keeps its receipts.**
+**Autonomous AI penetration testing that keeps its receipts — supercharged with 228 security & CVE verification skills.**
 
+Self-hosted multi-agent offensive security built on [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) (AGPL-3.0).
+A planner explores, workers run real tools, every finding stays bound to captured HTTP traffic,
+and **205+ added `SKILL.md` playbooks** cover OWASP, APIs, Cloud, Kubernetes, Active Directory, and **100 read-only CVE exposure checks (2012–2026)**.
 
-Self-hosted multi-agent offensive security. A planner explores, workers run real tools,
-and every finding stays bound to the assets and HTTP traffic that prove it.
+[![GitHub Stars](https://img.shields.io/github/stars/shishirpokhrel/ARTEX_V2?style=flat&color=6b34db)](https://github.com/shishirpokhrel/ARTEX_V2/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/shishirpokhrel/ARTEX_V2?style=flat&color=6b34db)](https://github.com/shishirpokhrel/ARTEX_V2/network/members)
+[![Skills](https://img.shields.io/badge/skills-228%20playbooks-6b34db)](docs/SKILLS_CATALOG.md)
+[![CVE Checks](https://img.shields.io/badge/CVE%20playbooks-100%20read--only-10b981)](docs/SKILLS_CATALOG.md#read-only-cve-exposure-playbooks-20122026)
+[![License](https://img.shields.io/github/license/shishirpokhrel/ARTEX_V2?color=6b34db)](LICENSE)
+[![Go](https://img.shields.io/github/go-mod/go-version/shishirpokhrel/ARTEX_V2?color=6b34db)](go.mod)
 
-[![Release](https://badgen.net/github/release/BaaRai/ARTEX?label=release&color=6b34db)](https://github.com/BaaRai/ARTEX/releases)
-[![Downloads](https://img.shields.io/github/downloads/BaaRai/ARTEX/total?color=6b34db)](https://github.com/BaaRai/ARTEX/releases)
-[![License](https://img.shields.io/github/license/BaaRai/ARTEX?color=6b34db)](LICENSE)
-[![X](web/public/x-badge.svg)](https://x.com/racem_m3lm)
-[![CI](https://github.com/BaaRai/ARTEX/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/BaaRai/ARTEX/actions/workflows/ci.yml)
-[![Go](https://img.shields.io/github/go-mod/go-version/BaaRai/ARTEX?color=6b34db)](go.mod)
-[![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/VKyvMTcgXh)
-
-[Quick start](#quick-start) · [Install guide](INSTALL.md) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Installation](#installation) · [Configuration](#configuration) · [Security](SECURITY.md)
-
-[![Join us on Discord](https://img.shields.io/badge/JOIN%20US%20ON-DISCORD-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/VKyvMTcgXh) [![Follow me on X](web/public/x-badge-big.svg)](https://x.com/racem_m3lm)
+[What's New in V2](#whats-new-in-artex-v2) · [228 Skills Pack](#228-skills-pack-standalone-or-full-stack) · [Quick Start](#quick-start) · [Internal Architecture](docs/ARTEX_INTERNAL_ARCHITECTURE.md) · [Screenshots](#screenshots) · [Installation](#installation) · [Security](SECURITY.md)
 
 </div>
 
 ---
+
+## What's New in ARTEX V2
+
+**ARTEX V2** tracks upstream [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) (originally by [Autumn-27](https://github.com/Autumn-27)) under AGPL-3.0 and extends it into a **batteries-included pentest & AppSec platform** plus a **reusable `SKILL.md` security playbook library**:
+
+| Capability | Upstream `BaaRai/ARTEX` | `ARTEX_V2` |
+| --- | :---: | :---: |
+| Core Dual-Graph Autonomous Pentest Engine | Included | Synced with upstream |
+| Built-in Agent Skills (`skills/`) | 23 core skills | **228 skills (+205 new playbooks)** |
+| Read-Only CVE Exposure Playbooks (2012–2026) | — | **100 CVE skills** (advisory-backed, non-destructive) |
+| Cloud, K8s, API, Auth, AD & DevSecOps Playbooks | Partial | **105 domain security & engineering skills** |
+| Skills-Only 1-Command Installer (ARTEX / Claude / Codex / OpenCode) | — | [`scripts/install-skills.sh`](scripts/install-skills.sh) |
+| Searchable Skills Catalog | — | [`docs/SKILLS_CATALOG.md`](docs/SKILLS_CATALOG.md) |
+| Subsystem-by-Subsystem Internal Architecture Guide | High-level map | [`docs/ARTEX_INTERNAL_ARCHITECTURE.md`](docs/ARTEX_INTERNAL_ARCHITECTURE.md) |
+
+---
+
+## 228 Skills Pack (Standalone or Full Stack)
+
+Already running upstream `BaaRai/ARTEX`, **Claude Code**, **Codex**, **OpenCode**, or **Antigravity**?
+Every skill follows the open `SKILL.md` specification and can be installed **without cloning the full Go/Next.js codebase**:
+
+```bash
+# Drop all 228 skills into an existing ARTEX checkout (./skills)
+curl -fsSL https://raw.githubusercontent.com/shishirpokhrel/ARTEX_V2/main/scripts/install-skills.sh | bash
+
+# Install into Claude Code or Antigravity / Codex
+curl -fsSL https://raw.githubusercontent.com/shishirpokhrel/ARTEX_V2/main/scripts/install-skills.sh | bash -s -- --dest ~/.claude/skills
+curl -fsSL https://raw.githubusercontent.com/shishirpokhrel/ARTEX_V2/main/scripts/install-skills.sh | bash -s -- --dest ~/.agents/skills
+
+# Install only the 100 read-only CVE verification skills (or --only security for the 105+ domain skills)
+curl -fsSL https://raw.githubusercontent.com/shishirpokhrel/ARTEX_V2/main/scripts/install-skills.sh | bash -s -- --only cve --dest ./skills
+```
+
+### What's Inside the Skills Pack
+
+| Category | Skills | Highlights |
+| --- | ---: | --- |
+| [**Read-Only CVE Exposure Playbooks (2012–2026)**](docs/SKILLS_CATALOG.md#read-only-cve-exposure-playbooks-20122026) | **100** | Log4Shell, ProxyShell, CosmicSting, MOVEit, Citrix Bleed, Ivanti, PAN-OS, Confluence, F5 BIG-IP, Spring4Shell, 2025/2026 CVEs — harmless build/config checks with advisory rows & backport caveats |
+| [**Web Application & Vulnerability Verification**](docs/SKILLS_CATALOG.md#web-application--vulnerability-verification) | **28** | IDOR/BOLA, BFLA, SQLi, XSS, SSRF, SSTI, XXE, RCE, Race Conditions, HTTP Desync, Prototype Pollution, Cache Poisoning, Business Logic |
+| [**Pentest Ops, Triage, Compliance & Detection**](docs/SKILLS_CATALOG.md#pentest-operations-triage-compliance--detection) | **14** | Rules of Engagement, Evidence Handling, CVSS v3.1/v4.0 Triage, Threat Modeling, Sigma/MITRE Detection, Remediation Retest, SOC 2 / ISO / PCI |
+| [**Network, Infrastructure, OS & Active Directory**](docs/SKILLS_CATALOG.md#network-infrastructure-os--active-directory) | **13** | Windows AD / Kerberos / ADCS, Linux Hardening, Attack Surface Inventory, OSINT, Subdomain Takeover, TLS, DNS/DMARC, SMB Signing, WAF/DDoS |
+| [**Engineering, Architecture, QA & Reliability**](docs/SKILLS_CATALOG.md#engineering-architecture-qa--reliability) | **12** | DevSecOps, Solution Architecture, Distributed Systems, Code Review, SRE, Database Security, Load Testing, DR/BCP |
+| [**API, GraphQL, gRPC & Webhook Security**](docs/SKILLS_CATALOG.md#api-graphql-grpc--webhook-security) | **11** | OWASP API Top 10, API Gateway Audit, GraphQL, gRPC, WebSockets, Webhooks, Property Authorization, Version Drift |
+| [**Code Audit, Supply Chain, AI & Mobile Security**](docs/SKILLS_CATALOG.md#code-audit-supply-chain-ai--mobile-security) | **11** | LLM/AI Security Audit, Go/Java/Python/Node Audits, CI/CD Trust Boundaries, SBOM/SCA, Artifact Provenance, Secrets Review, Mobile |
+| [**Cloud, Containers, Kubernetes & IaC**](docs/SKILLS_CATALOG.md#cloud-containers-kubernetes--iac) | **10** | AWS, Azure, GCP, IAM Effective Access, S3 Exposure, Docker Audit, Kubernetes RBAC & Workloads, IaC Review |
+| [**Authentication, Identity & Session Security**](docs/SKILLS_CATALOG.md#authentication-identity--session-security) | **6** | JWT/OIDC, SAML 2.0 SSO, MFA Enrollment/Recovery, Password Reset, Session Lifecycle, Auth Architecture |
+| [**Core Upstream ARTEX Skills**](docs/SKILLS_CATALOG.md#core-upstream-artex-skills-baaraiartex) | **23** | Ghidra, Nuclei, BBOT, Playwright, Android ADB/DEX, Patch Diff, Greybox Source, EDR Bypass RE, ScopeSentry |
+| **Total** | **228** | [**Browse the complete searchable Skills Catalog →**](docs/SKILLS_CATALOG.md) |
+
+> **Why read-only CVE playbooks?** Each `check-cve-*` skill verifies exposure via authorized build/config/patch evidence, cites the official vendor advisory, warns about distro/backport false positives, and outputs a structured **`Exposed` / `Not currently exposed` / `Inconclusive`** verdict — without throwing noisy or destructive exploit payloads at production targets.
+
+---
+
+## Internal Architecture Deep-Dive
+
+Want to understand how a production multi-agent pentesting engine actually works under the hood?
+Read [**`docs/ARTEX_INTERNAL_ARCHITECTURE.md`**](docs/ARTEX_INTERNAL_ARCHITECTURE.md) — a 319-line engineering walkthrough covering:
+
+- Process startup, `norma` SDK agent loops, and graceful abort handling
+- Dual-graph PostgreSQL schema (`assets` + `exploration_nodes` + `exploration_anchors`)
+- `plannerLoop` + `N` concurrent `workerLoops` scheduling and deadline coordination
+- MITM recording proxy (`:8788`), SQLite FTS5 traffic search, and SHA-256 immutable evidence blobs
+- PreToolUse / PostToolUse guardrails, scope gates, and LLM failover pools
+
+---
+
+## Core Platform Overview
 
 ARTEX is a self-hosted, LLM-driven penetration testing platform. It is not a chat wrapper around
 a scanner: a planner splits a goal into intents, workers execute them with real tools, and the
@@ -51,8 +116,8 @@ justify it, and every autonomous action passes through scope rules, approval gat
 ## Quick start
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
-cd ARTEX
+git clone https://github.com/shishirpokhrel/ARTEX_V2.git
+cd ARTEX_V2
 cp .env.example .env            # set POSTGRES_PASSWORD, ARTEX_RUNNER_TOKEN (and optionally an LLM key)
 docker compose build artex artex-runner
 docker compose --profile build-only build artex-worker artex-egress-proxy
@@ -393,8 +458,8 @@ worker remains confined to the intent it claimed.
 ### Option 1: one-click install script (recommended)
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
-cd ARTEX
+git clone https://github.com/shishirpokhrel/ARTEX_V2.git
+cd ARTEX_V2
 ./install.sh
 ```
 
@@ -414,8 +479,8 @@ first-run claim), or keep loopback and use a reverse proxy or SSH tunnel.
 Build from a checkout with Docker Compose:
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
-cd ARTEX
+git clone https://github.com/shishirpokhrel/ARTEX_V2.git
+cd ARTEX_V2
 cp .env.example .env            # set POSTGRES_PASSWORD, optionally ANTHROPIC_API_KEY
 docker compose build artex artex-runner
 docker compose --profile build-only build artex-worker artex-egress-proxy
@@ -1286,8 +1351,9 @@ flowchart TB
 | **Supporting** | Recording MITM proxy, approval gate, async enrichment, MCP/skills/memory/report |
 
 For the code-level map (execution flow, trust boundaries, decisions) see
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); for startup, configuration precedence,
-backup and key rotation see [docs/OPS.md](docs/OPS.md).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and the full subsystem walkthrough in
+[docs/ARTEX_INTERNAL_ARCHITECTURE.md](docs/ARTEX_INTERNAL_ARCHITECTURE.md); for startup,
+configuration precedence, backup and key rotation see [docs/OPS.md](docs/OPS.md).
 
 ---
 
@@ -1316,7 +1382,19 @@ Operational security properties:
 
 ## About this project
 
-This repository is the actively maintained community continuation of ARTEX, originally by [Autumn-27](https://github.com/Autumn-27). It diverges from the original with its own features and fixes, tracked in [CHANGELOG.md](CHANGELOG.md), under the same AGPL-3.0 license. The original repository is no longer public, so the link points to the author profile.
+**ARTEX V2** ([shishirpokhrel/ARTEX_V2](https://github.com/shishirpokhrel/ARTEX_V2)) is a skills-expanded, architecture-documented edition built on upstream [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) (the community continuation of ARTEX, originally by [Autumn-27](https://github.com/Autumn-27)), maintained under the same **AGPL-3.0** license.
+
+It tracks upstream engine improvements while adding **205+ security & CVE verification playbooks** ([Skills Catalog](docs/SKILLS_CATALOG.md)), a **1-command skills installer** ([`scripts/install-skills.sh`](scripts/install-skills.sh)), and a deep **Internal Architecture Guide** ([`docs/ARTEX_INTERNAL_ARCHITECTURE.md`](docs/ARTEX_INTERNAL_ARCHITECTURE.md)).
+
+### Contributing skills & CVE playbooks
+
+Contributions are welcome — especially new **read-only CVE verification skills** and **AppSec/Cloud/API playbooks**:
+
+- [Request a CVE verification skill](https://github.com/shishirpokhrel/ARTEX_V2/issues/new?template=request-cve-skill.yml)
+- [Submit a new security skill](https://github.com/shishirpokhrel/ARTEX_V2/issues/new?template=submit-skill.yml)
+- If this repo or the 228-skill pack helps your security workflow, consider giving it a **Star** so more engineers and security researchers can discover it.
+
+[![Star History Chart](https://api.star-history.com/svg?repos=shishirpokhrel/ARTEX_V2&type=Date)](https://star-history.com/#shishirpokhrel/ARTEX_V2&Date)
 
 ---
 
